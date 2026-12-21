@@ -5,6 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
   <title>Video Hub</title>
   <script src="https://telegram.org/js/telegram-web-app.js"></script>
+  <script src="https://sad.adsgram.ai/js/sad.min.js"></script>
   <script src="https://cdn.jsdelivr.net/npm/hls.js@1"></script>
   <style>
     :root {
@@ -82,10 +83,7 @@
       gap: 8px;
       flex-wrap: wrap;
     }
-    .pills {
-      display: flex;
-      gap: 6px;
-    }
+    .pills { display: flex; gap: 6px; }
     .pill {
       background: var(--card);
       color: var(--muted);
@@ -221,6 +219,29 @@
       cursor: pointer;
     }
     .load-more-btn:disabled { opacity: 0.5; }
+    .ad-overlay {
+      position: fixed;
+      inset: 0;
+      z-index: 60;
+      background: rgba(0, 0, 0, 0.82);
+      display: none;
+      align-items: center;
+      justify-content: center;
+      flex-direction: column;
+      gap: 12px;
+      color: var(--text);
+      font-size: 0.95rem;
+    }
+    .ad-overlay.open { display: flex; }
+    .spinner {
+      width: 34px;
+      height: 34px;
+      border: 3px solid rgba(255, 255, 255, 0.2);
+      border-top-color: var(--accent);
+      border-radius: 50%;
+      animation: spin 0.8s linear infinite;
+    }
+    @keyframes spin { to { transform: rotate(360deg); } }
     .modal {
       position: fixed;
       inset: 0;
@@ -350,6 +371,13 @@
     </div>
   </main>
 
+  <!-- Loading overlay while AdsGram ad initializes -->
+  <div class="ad-overlay" id="adOverlay">
+    <div class="spinner"></div>
+    <div>Ad load ho raha hai... Video turant start hoga</div>
+  </div>
+
+  <!-- Video Player Modal -->
   <div class="modal" id="playerModal">
     <div class="modal-box">
       <div class="modal-head">
@@ -365,9 +393,10 @@
   </div>
 
   <script>
-    if (window.Telegram && window.Telegram.WebApp) {
-      window.Telegram.WebApp.ready();
-      window.Telegram.WebApp.expand();
+    const tg = (window.Telegram && window.Telegram.WebApp) ? window.Telegram.WebApp : null;
+    if (tg) {
+      tg.ready();
+      tg.expand();
     }
 
     const grid = document.getElementById("grid");
@@ -382,6 +411,7 @@
     const refreshBtn = document.getElementById("refreshBtn");
     const syncText = document.getElementById("syncText");
 
+    const adOverlay = document.getElementById("adOverlay");
     const modal = document.getElementById("playerModal");
     const modalTitle = document.getElementById("modalTitle");
     const playerArea = document.getElementById("playerArea");
@@ -395,6 +425,50 @@
     let playableOnly = false;
     let isLoading = false;
     let hlsInstance = null;
+
+    // AdsGram Interstitial setup (default int-67021, overridable via /api/config)
+    let adsgramBlockId = "int-67021";
+    let adCooldownSec = 0;
+    let lastAdShownAt = 0;
+    let adController = null;
+    let isAdShowing = false;
+
+    function initAdsgram(blockId) {
+      adsgramBlockId = (blockId || "").trim();
+      if (!adsgramBlockId || !window.Adsgram) {
+        adController = null;
+        return;
+      }
+      try {
+        adController = window.Adsgram.init({ blockId: adsgramBlockId });
+      } catch (e) {
+        adController = null;
+      }
+    }
+
+    async function loadAppConfig() {
+      initAdsgram(adsgramBlockId);
+      try {
+        const res = await fetch("/api/config");
+        if (!res.ok) return;
+        const cfg = await res.json();
+        adCooldownSec = Number(cfg.ad_cooldown_sec || 0);
+        if (typeof cfg.adsgram_block_id === "string" && cfg.adsgram_block_id !== adsgramBlockId) {
+          initAdsgram(cfg.adsgram_block_id);
+        }
+      } catch {}
+    }
+
+    async function trackTelegramUser() {
+      if (!tg || !tg.initData) return;
+      try {
+        await fetch("/api/track-user", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ initData: tg.initData })
+        });
+      } catch {}
+    }
 
     const FALLBACK_THUMB =
       "data:image/svg+xml;charset=UTF-8," +
@@ -542,8 +616,33 @@
 
       card.appendChild(thumbWrap);
       card.appendChild(body);
-      card.addEventListener("click", () => openPlayer(video));
+      card.addEventListener("click", () => handleCardClick(video));
       grid.appendChild(card);
+    }
+
+    async function handleCardClick(video) {
+      if (isAdShowing) return;
+
+      const now = Date.now();
+      const cooldownDone = adCooldownSec <= 0 || (now - lastAdShownAt) >= adCooldownSec * 1000;
+      const inTelegram = Boolean(tg && tg.initData);
+
+      // Show AdsGram Interstitial inside Telegram Mini App, then auto-play video
+      if (adController && cooldownDone && inTelegram) {
+        isAdShowing = true;
+        adOverlay.classList.add("open");
+        try {
+          await adController.show();
+          lastAdShownAt = Date.now();
+        } catch (err) {
+          // No-fill / ad closed / network error -> still play video smoothly
+        } finally {
+          adOverlay.classList.remove("open");
+          isAdShowing = false;
+        }
+      }
+
+      openPlayer(video);
     }
 
     function showFallback(message, originalUrl) {
@@ -599,11 +698,15 @@
           hlsInstance = new window.Hls();
           hlsInstance.loadSource(vurl);
           hlsInstance.attachMedia(vid);
+          hlsInstance.on(window.Hls.Events.MANIFEST_PARSED, () => {
+            vid.play().catch(() => {});
+          });
           hlsInstance.on(window.Hls.Events.ERROR, (_, data) => {
             if (data.fatal) showFallback("HLS stream load nahi hua. Original site par dekhein.", orig);
           });
         } else if (vid.canPlayType("application/vnd.apple.mpegurl")) {
           vid.src = vurl;
+          vid.play().catch(() => {});
         } else {
           showFallback("Browser HLS play nahi kar pa raha. Original site par dekhein.", orig);
         }
@@ -617,6 +720,7 @@
         vid.setAttribute("referrerpolicy", "no-referrer");
         vid.onerror = () => showFallback("Direct video yahan block ho gaya hai. Original site par dekhein.", orig);
         playerArea.appendChild(vid);
+        vid.play().catch(() => {});
       } else {
         modalType.textContent = "Embedded Player";
         const iframe = document.createElement("iframe");
@@ -673,6 +777,8 @@
       fetchVideos(false);
     });
 
+    loadAppConfig();
+    trackTelegramUser();
     fetchVideos(true);
     fetchStatus();
   </script>

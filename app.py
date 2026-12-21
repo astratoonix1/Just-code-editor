@@ -1,4 +1,4 @@
-"""Sitemap scraper + JSON API + Telegram Mini App host (Flask).
+"""Sitemap scraper + JSON API + Telegram Bot (Log Channel & /user) + Mini App host (Flask).
 
 Every setting can be customized via environment variables on Render.
 """
@@ -19,7 +19,7 @@ import zlib
 from collections import Counter, deque
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta, timezone
-from urllib.parse import urljoin, urlparse
+from urllib.parse import parse_qsl, urljoin, urlparse
 
 import requests
 from apscheduler.schedulers.background import BackgroundScheduler
@@ -91,7 +91,7 @@ SITEMAP_REVERSE = env_bool("SITEMAP_REVERSE", False)
 MAX_SITEMAPS = env_int("MAX_SITEMAPS", 80, 1, 500)
 SITEMAP_CACHE_MINUTES = env_int("SITEMAP_CACHE_MINUTES", 60, 1, 1440)
 
-# Scraper (faster parallel batch fetching, tuned for Render Free Tier)
+# Scraper (parallel batch fetching, tuned for Render Free Tier)
 BATCH_SIZE = env_int("BATCH_SIZE", 50, 1, 500)
 SCRAPE_WORKERS = env_int("SCRAPE_WORKERS", 3, 1, 8)
 REQUEST_DELAY = env_float("REQUEST_DELAY", 0.3)
@@ -99,7 +99,7 @@ REQUEST_TIMEOUT = env_int("REQUEST_TIMEOUT", 18, 1, 60)
 MAX_DOWNLOAD_MB = env_int("MAX_DOWNLOAD_MB", 8, 1, 32)
 MAX_RETRIES = env_int("MAX_RETRIES", 3, 1, 20)
 RETRY_AFTER_HOURS = env_float("RETRY_AFTER_HOURS", 2.0)
-REQUIRE_VIDEO = env_bool("REQUIRE_VIDEO", False)  # False => save post even if player is JS-only
+REQUIRE_VIDEO = env_bool("REQUIRE_VIDEO", False)
 ALLOW_FALLBACK_IFRAME = env_bool("ALLOW_FALLBACK_IFRAME", True)
 
 USER_AGENT = env_str(
@@ -131,7 +131,25 @@ MONGO_DB = env_str("MONGO_DB", "sitemap_api")
 MONGO_COLLECTION = env_str("MONGO_COLLECTION", "videos")
 SQLITE_PATH = env_str("SQLITE_PATH", "videos.db")
 
-# Admin panel (disabled until both ADMIN_EMAIL and ADMIN_PASSWORD are set)
+# Telegram Bot, Log Channel & Mini App Ads (AdsGram)
+BOT_TOKEN = env_str("BOT_TOKEN")
+LOG_CHANNEL_ID = env_str("LOG_CHANNEL_ID")  # e.g. -1001234567890 (bot must be admin)
+ADMIN_IDS = {
+    int(x) for x in env_list("ADMIN_IDS", "")
+    if x.lstrip("-").isdigit()
+}
+WEBAPP_URL = (env_str("WEBAPP_URL") or env_str("RENDER_EXTERNAL_URL")).rstrip("/")
+WEBHOOK_SECRET = env_str("WEBHOOK_SECRET") or (
+    hashlib.sha256(f"wh:{BOT_TOKEN}".encode()).hexdigest()[:32] if BOT_TOKEN else ""
+)
+BOT_USERS_PER_PAGE = env_int("BOT_USERS_PER_PAGE", 10, 1, 30)
+LOG_INDEX_TITLES = env_int("LOG_INDEX_TITLES", 15, 0, 30)
+
+# AdsGram Interstitial Ad settings
+ADSGRAM_BLOCK_ID = env_str("ADSGRAM_BLOCK_ID", "int-67021")
+ADSGRAM_COOLDOWN_SEC = env_int("ADSGRAM_COOLDOWN_SEC", 0, 0, 3600)
+
+# Web Admin panel (disabled until both ADMIN_EMAIL and ADMIN_PASSWORD are set)
 ADMIN_EMAIL = env_str("ADMIN_EMAIL").lower()
 ADMIN_PASSWORD = env_str("ADMIN_PASSWORD")
 SECRET_KEY = env_str("SECRET_KEY")
@@ -190,6 +208,16 @@ class SQLiteStore:
                     retry_at TEXT NOT NULL, reason TEXT)"""
             )
             db.execute("CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT)")
+            db.execute(
+                """CREATE TABLE IF NOT EXISTS users (
+                    user_id INTEGER PRIMARY KEY,
+                    username TEXT,
+                    first_name TEXT,
+                    last_name TEXT,
+                    source TEXT,
+                    first_seen TEXT NOT NULL,
+                    last_seen TEXT NOT NULL)"""
+            )
         db.close()
 
     def _connect(self):
@@ -213,6 +241,7 @@ class SQLiteStore:
         finally:
             db.close()
 
+    # --- Video methods ---
     def saved_urls(self, urls):
         found = set()
         for part in chunks(urls):
@@ -355,6 +384,52 @@ class SQLiteStore:
         )
         return [dict(r) for r in rows], total
 
+    # --- User tracking methods ---
+    def upsert_user(self, user_id, username="", first_name="", last_name="", source="bot"):
+        uid = int(user_id)
+        now = now_iso()
+        uname = (username or "").lstrip("@").strip()
+        fname = (first_name or "").strip()
+        lname = (last_name or "").strip()
+        with self._write_lock:
+            db = self._connect()
+            try:
+                with db:
+                    exists = db.execute(
+                        "SELECT 1 FROM users WHERE user_id = ? LIMIT 1", (uid,)
+                    ).fetchone() is not None
+                    if not exists:
+                        db.execute(
+                            """INSERT INTO users
+                               (user_id, username, first_name, last_name, source, first_seen, last_seen)
+                               VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                            (uid, uname, fname, lname, source, now, now),
+                        )
+                        return True
+                    db.execute(
+                        """UPDATE users SET
+                             username = ?,
+                             first_name = CASE WHEN ? != '' THEN ? ELSE first_name END,
+                             last_name = ?,
+                             last_seen = ?
+                           WHERE user_id = ?""",
+                        (uname, fname, fname, lname, now, uid),
+                    )
+                    return False
+            finally:
+                db.close()
+
+    def list_users(self, page, limit):
+        total = self._query("SELECT COUNT(*) AS n FROM users")[0]["n"]
+        rows = self._query(
+            "SELECT * FROM users ORDER BY first_seen DESC LIMIT ? OFFSET ?",
+            (limit, (page - 1) * limit),
+        )
+        return [dict(r) for r in rows], total
+
+    def count_users(self):
+        return self._query("SELECT COUNT(*) AS n FROM users")[0]["n"]
+
 
 class MongoStore:
     name = "mongodb"
@@ -367,12 +442,14 @@ class MongoStore:
         self.settings = db[f"{collection}_settings"]
         self.videos = db[collection]
         self.failed = db[f"{collection}_failures"]
+        self.users = db[f"{collection}_users"]
         self._indexed = False
 
     def _ensure_index(self):
         if not self._indexed:
             self.videos.create_index("url", unique=True)
             self.videos.create_index([("added_at", -1)])
+            self.users.create_index([("first_seen", -1)])
             self._indexed = True
 
     def saved_urls(self, urls):
@@ -487,9 +564,360 @@ class MongoStore:
                   .limit(limit))
         return [{**d, "id": str(d["_id"])} for d in cursor], total
 
+    # --- User tracking methods ---
+    def upsert_user(self, user_id, username="", first_name="", last_name="", source="bot"):
+        self._ensure_index()
+        uid = int(user_id)
+        now = now_iso()
+        uname = (username or "").lstrip("@").strip()
+        fname = (first_name or "").strip()
+        lname = (last_name or "").strip()
+        res = self.users.update_one(
+            {"_id": uid},
+            {
+                "$set": {
+                    "user_id": uid,
+                    "username": uname,
+                    "first_name": fname,
+                    "last_name": lname,
+                    "last_seen": now,
+                },
+                "$setOnInsert": {
+                    "source": source,
+                    "first_seen": now,
+                },
+            },
+            upsert=True,
+        )
+        return res.upserted_id is not None
+
+    def list_users(self, page, limit):
+        total = self.users.count_documents({})
+        cursor = (
+            self.users.find({})
+            .sort([("first_seen", -1)])
+            .skip((page - 1) * limit)
+            .limit(limit)
+        )
+        rows = []
+        for d in cursor:
+            rows.append({
+                "user_id": d.get("user_id", d["_id"]),
+                "username": d.get("username", ""),
+                "first_name": d.get("first_name", ""),
+                "last_name": d.get("last_name", ""),
+                "source": d.get("source", "bot"),
+                "first_seen": d.get("first_seen", ""),
+                "last_seen": d.get("last_seen", ""),
+            })
+        return rows, total
+
+    def count_users(self):
+        return self.users.count_documents({})
+
 
 store = (MongoStore(MONGO_URI, MONGO_DB, MONGO_COLLECTION) if MONGO_URI
          else SQLiteStore(SQLITE_PATH))
+
+
+# ---------------------------------------------------------------------------
+# Telegram Bot API Helper + Log Channel + Webhook Registration
+# ---------------------------------------------------------------------------
+def tg_api(method, payload=None, timeout=12):
+    if not BOT_TOKEN:
+        return None
+    url = f"https://api.telegram.org/bot{BOT_TOKEN}/{method}"
+    try:
+        resp = requests.post(url, json=payload or {}, timeout=timeout)
+        data = resp.json()
+        if not data.get("ok"):
+            desc = data.get("description", "unknown error")
+            if "message is not modified" not in desc.lower():
+                log.warning("Telegram API %s failed: %s", method, desc)
+        return data
+    except Exception as exc:
+        log.warning("Telegram API %s exception: %s", method, exc)
+        return None
+
+
+def send_log_async(html_text):
+    """Sends a formatted HTML message to LOG_CHANNEL_ID in a background thread."""
+    if not (BOT_TOKEN and LOG_CHANNEL_ID and html_text):
+        return
+    msg = html_text[:3950]
+
+    def _worker():
+        tg_api(
+            "sendMessage",
+            {
+                "chat_id": LOG_CHANNEL_ID,
+                "text": msg,
+                "parse_mode": "HTML",
+                "disable_web_page_preview": True,
+            },
+        )
+
+    threading.Thread(target=_worker, daemon=True).start()
+
+
+def setup_telegram_webhook(base_url=None):
+    """Registers Flask /telegram/webhook with Telegram Bot API."""
+    target_base = (base_url or WEBAPP_URL).rstrip("/")
+    if not BOT_TOKEN:
+        return {"ok": False, "error": "BOT_TOKEN is not set"}
+    if not target_base.startswith("https://"):
+        return {"ok": False, "error": "HTTPS WEBAPP_URL / RENDER_EXTERNAL_URL required"}
+
+    webhook_url = f"{target_base}/telegram/webhook"
+    payload = {
+        "url": webhook_url,
+        "allowed_updates": ["message", "callback_query"],
+        "drop_pending_updates": False,
+    }
+    if WEBHOOK_SECRET:
+        payload["secret_token"] = WEBHOOK_SECRET
+
+    res = tg_api("setWebhook", payload)
+    if res and res.get("ok"):
+        log.info("Telegram webhook registered -> %s", webhook_url)
+    return res or {"ok": False, "error": "request failed"}
+
+
+def is_tg_admin(user_id):
+    try:
+        return int(user_id) in ADMIN_IDS
+    except (TypeError, ValueError):
+        return False
+
+
+def _esc(val):
+    return html.escape(str(val or ""), quote=False)
+
+
+def _format_user_line(idx, u):
+    name = " ".join(p for p in (u.get("first_name"), u.get("last_name")) if p).strip() or "Unknown"
+    uname = u.get("username", "").lstrip("@").strip()
+    uname_str = f"@{_esc(uname)}" if uname else "<i>No username</i>"
+    src = _esc(u.get("source") or "bot")
+    uid = _esc(u.get("user_id"))
+    return f"{idx}. <b>{_esc(name)}</b> — {uname_str}\n    ID: <code>{uid}</code> · {src}"
+
+
+def build_users_page(page=1):
+    per_page = BOT_USERS_PER_PAGE
+    page = max(1, int(page))
+    rows, total = store.list_users(page, per_page)
+    total_pages = max(1, (total + per_page - 1) // per_page)
+    if page > total_pages:
+        page = total_pages
+        rows, total = store.list_users(page, per_page)
+
+    if total == 0:
+        text = "👥 <b>Users List</b>\n\nAbhi koi user register nahi hua hai."
+    else:
+        start_num = (page - 1) * per_page + 1
+        lines = [_format_user_line(start_num + i, u) for i, u in enumerate(rows)]
+        text = (
+            f"👥 <b>Registered Users</b> (Total: <b>{total}</b>)\n"
+            f"Page <b>{page}</b> / <b>{total_pages}</b>\n\n"
+            + "\n".join(lines)
+        )
+
+    nav_row = []
+    if page > 1:
+        nav_row.append({"text": "⬅️ Prev", "callback_data": f"users_page:{page - 1}"})
+    nav_row.append({"text": f"📄 {page}/{total_pages}", "callback_data": "noop"})
+    if page < total_pages:
+        nav_row.append({"text": "Next ➡️", "callback_data": f"users_page:{page + 1}"})
+
+    keyboard = {"inline_keyboard": [nav_row, [{"text": "🔄 Refresh", "callback_data": f"users_page:{page}"}]]}
+    return text, keyboard
+
+
+def record_telegram_user(user_obj, source="bot"):
+    """Stores Telegram user & notifies LOG_CHANNEL_ID if brand new."""
+    if not isinstance(user_obj, dict) or not user_obj.get("id"):
+        return False
+    is_new = store.upsert_user(
+        user_id=user_obj["id"],
+        username=user_obj.get("username", ""),
+        first_name=user_obj.get("first_name", ""),
+        last_name=user_obj.get("last_name", ""),
+        source=source,
+    )
+    if is_new:
+        try:
+            total_users = store.count_users()
+        except Exception:
+            total_users = "?"
+        name = " ".join(
+            p for p in (user_obj.get("first_name"), user_obj.get("last_name")) if p
+        ).strip() or "Unknown"
+        uname = (user_obj.get("username") or "").lstrip("@").strip()
+        uname_str = f"@{_esc(uname)}" if uname else "<i>No username</i>"
+        src_label = "Mini App" if source == "miniapp" else "Bot /start"
+        send_log_async(
+            "👤 <b>New User Joined</b>\n"
+            f"Name: <b>{_esc(name)}</b>\n"
+            f"Username: {uname_str}\n"
+            f"ID: <code>{_esc(user_obj['id'])}</code>\n"
+            f"Source: {src_label}\n"
+            f"Total Users: <b>{total_users}</b>"
+        )
+    return is_new
+
+
+def verify_telegram_init_data(init_data):
+    """Verifies Telegram Mini App initData HMAC-SHA256 signature and returns user dict or None."""
+    if not (init_data and BOT_TOKEN):
+        return None
+    pairs = parse_qsl(init_data, keep_blank_values=True)
+    data_map = dict(pairs)
+    received_hash = data_map.pop("hash", "")
+    if not received_hash:
+        return None
+    check_str = "\n".join(f"{k}={v}" for k, v in sorted(data_map.items()))
+    secret_key = hmac.new(b"WebAppData", BOT_TOKEN.encode(), hashlib.sha256).digest()
+    calc_hash = hmac.new(secret_key, check_str.encode(), hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(calc_hash, received_hash):
+        return None
+    raw_user = data_map.get("user")
+    if not raw_user:
+        return None
+    try:
+        user_obj = json.loads(raw_user)
+        return user_obj if isinstance(user_obj, dict) and user_obj.get("id") else None
+    except ValueError:
+        return None
+
+
+def handle_telegram_update(update):
+    """Processes incoming Telegram message & callback_query updates."""
+    if not isinstance(update, dict):
+        return
+
+    # 1. Inline button clicks (Prev / Next / Refresh)
+    cb = update.get("callback_query")
+    if cb:
+        cb_id = cb.get("id")
+        from_user = cb.get("from") or {}
+        uid = from_user.get("id")
+        data = (cb.get("data") or "").strip()
+        msg = cb.get("message") or {}
+        chat_id = (msg.get("chat") or {}).get("id")
+        message_id = msg.get("message_id")
+
+        if data == "noop":
+            tg_api("answerCallbackQuery", {"callback_query_id": cb_id})
+            return
+
+        if data.startswith("users_page:"):
+            if not is_tg_admin(uid):
+                tg_api(
+                    "answerCallbackQuery",
+                    {"callback_query_id": cb_id, "text": "Sirf Admin yeh use kar sakta hai.", "show_alert": True},
+                )
+                return
+            try:
+                page = int(data.split(":", 1)[1])
+            except ValueError:
+                page = 1
+            text, keyboard = build_users_page(page)
+            tg_api(
+                "editMessageText",
+                {
+                    "chat_id": chat_id,
+                    "message_id": message_id,
+                    "text": text,
+                    "parse_mode": "HTML",
+                    "reply_markup": keyboard,
+                    "disable_web_page_preview": True,
+                },
+            )
+            tg_api("answerCallbackQuery", {"callback_query_id": cb_id})
+            return
+
+        tg_api("answerCallbackQuery", {"callback_query_id": cb_id})
+        return
+
+    # 2. Text commands
+    message = update.get("message")
+    if not message:
+        return
+    chat = message.get("chat") or {}
+    chat_id = chat.get("id")
+    from_user = message.get("from") or {}
+    uid = from_user.get("id")
+    text = (message.get("text") or "").strip()
+
+    if from_user.get("id") and not from_user.get("is_bot"):
+        try:
+            record_telegram_user(from_user, source="bot")
+        except Exception:
+            log.exception("Failed to record bot user")
+
+    if not text.startswith("/"):
+        return
+
+    cmd = text.split()[0].split("@")[0].lower()
+
+    if cmd == "/start":
+        welcome = (
+            "👋 <b>Welcome!</b>\n\n"
+            "Neeche button par click karke saare latest videos dekhein."
+        )
+        payload = {"chat_id": chat_id, "text": welcome, "parse_mode": "HTML"}
+        if WEBAPP_URL.startswith("https://"):
+            payload["reply_markup"] = {
+                "inline_keyboard": [[{"text": "🎬 Open Videos", "web_app": {"url": WEBAPP_URL}}]]
+            }
+        tg_api("sendMessage", payload)
+        return
+
+    if cmd in ("/user", "/users"):
+        if not is_tg_admin(uid):
+            tg_api("sendMessage", {"chat_id": chat_id, "text": "⛔ Sirf Admin yeh command use kar sakta hai."})
+            return
+        reply_text, keyboard = build_users_page(1)
+        tg_api(
+            "sendMessage",
+            {
+                "chat_id": chat_id,
+                "text": reply_text,
+                "parse_mode": "HTML",
+                "reply_markup": keyboard,
+                "disable_web_page_preview": True,
+            },
+        )
+        return
+
+    if cmd == "/stats":
+        if not is_tg_admin(uid):
+            tg_api("sendMessage", {"chat_id": chat_id, "text": "⛔ Sirf Admin yeh command use kar sakta hai."})
+            return
+        total_v, playable_v = store.count_all()
+        total_u = store.count_users()
+        fails = store.failure_count()
+        snap = get_status_snapshot()
+        stats_msg = (
+            "📊 <b>Bot &amp; Scraper Stats</b>\n\n"
+            f"🎬 Total Videos: <b>{total_v}</b> (Playable: <b>{playable_v}</b>)\n"
+            f"👥 Total Users: <b>{total_u}</b>\n"
+            f"⚠️ Failed/Blocked Links: <b>{fails}</b>\n"
+            f"💾 Database: <code>{_esc(store.name)}</code>\n"
+            f"⚙️ Sync: <b>{'Running' if snap.get('running') else 'Idle'}</b>"
+        )
+        tg_api("sendMessage", {"chat_id": chat_id, "text": stats_msg, "parse_mode": "HTML"})
+        return
+
+    if cmd == "/sync":
+        if not is_tg_admin(uid):
+            tg_api("sendMessage", {"chat_id": chat_id, "text": "⛔ Sirf Admin yeh command use kar sakta hai."})
+            return
+        started = start_sync()
+        msg = "🔄 Sync start ho gaya hai! Naye files aate hi Log Channel mein update aa jayega." if started else "⏳ Sync pehle se chal raha hai."
+        tg_api("sendMessage", {"chat_id": chat_id, "text": msg})
+        return
 
 
 # ---------------------------------------------------------------------------
@@ -658,7 +1086,6 @@ def collect_sitemap_urls(start, force_refresh=False):
             child_urls = [u for u, _, _ in entries]
             if SITEMAP_EXCLUDE:
                 filtered = [u for u in child_urls if not re.search(SITEMAP_EXCLUDE, u, re.I)]
-                # Only drop excluded sitemaps if at least one post/video sitemap remains
                 if filtered:
                     skipped = len(child_urls) - len(filtered)
                     if skipped:
@@ -751,7 +1178,6 @@ def meta_val(soup, *names):
 
 
 def json_ld_video(soup):
-    """Finds schema.org VideoObject even when @type is a list or nested in @graph."""
     for script in soup.find_all("script", type=re.compile(r"ld\+json", re.I)):
         raw = script.string or script.get_text() or ""
         if not raw.strip():
@@ -777,7 +1203,6 @@ def json_ld_video(soup):
 
 
 def _pick_best_media(candidates):
-    """Prefers full video over preview/trailer clips and MP4/HLS over generic embeds."""
     unique = list(dict.fromkeys(c for c in candidates if c))
     if not unique:
         return ""
@@ -842,7 +1267,6 @@ def _scan_scripts_and_attrs(soup, base):
             elif any(h in u.lower() for h in VIDEO_HOST_HINTS):
                 embed_urls.append(u)
 
-        # Decode short base64 player URLs (used by many WP video themes)
         for b64 in ATOB_RE.findall(norm):
             try:
                 decoded = base64.b64decode(b64).decode("utf-8", errors="ignore")
@@ -864,12 +1288,10 @@ def _scan_scripts_and_attrs(soup, base):
 
 
 def find_video(soup, base, sitemap_meta=None):
-    """Returns (url, video_type, debug_info). video_type: video | hls | embed | link."""
     sitemap_meta = sitemap_meta or {}
     ld = json_ld_video(soup)
     raw_iframes = soup.find_all("iframe")
 
-    # Inspect <noscript> blocks too (lazy-load plugins hide iframes/videos inside them)
     extra_soups = []
     for ns in soup.find_all("noscript"):
         inner = ns.decode_contents()
@@ -877,7 +1299,6 @@ def find_video(soup, base, sitemap_meta=None):
             extra_soups.append(BeautifulSoup(inner, "lxml"))
     all_soups = [soup] + extra_soups
 
-    # 1. <video> / <source> tags
     video_candidates = []
     for sp in all_soups:
         for tag in sp.select(
@@ -894,13 +1315,11 @@ def find_video(soup, base, sitemap_meta=None):
     if best:
         return best, classify_video_url(best), {"src": "video_tag", "iframes": len(raw_iframes)}
 
-    # 2. Sitemap <video:content_loc> (if present)
     if sitemap_meta.get("content_loc"):
         u = absolute(base, sitemap_meta["content_loc"])
         if u:
             return u, classify_video_url(u), {"src": "sitemap_content_loc", "iframes": len(raw_iframes)}
 
-    # 3. JSON-LD VideoObject contentUrl & OpenGraph direct media meta
     for u in (
         absolute(base, ld.get("contentUrl")),
         absolute(base, meta_val(soup, "og:video:secure_url", "og:video:url", "og:video", "twitter:player:stream")),
@@ -908,7 +1327,6 @@ def find_video(soup, base, sitemap_meta=None):
         if u and MEDIA_EXT_RE.search(u):
             return u, classify_video_url(u), {"src": "meta_or_ld_direct", "iframes": len(raw_iframes)}
 
-    # 4. Inline <script> and data-* attributes
     script_media, script_embeds = _scan_scripts_and_attrs(soup, base)
     best_script_media = _pick_best_media(script_media)
     if best_script_media:
@@ -916,7 +1334,6 @@ def find_video(soup, base, sitemap_meta=None):
             "src": "script_or_data", "iframes": len(raw_iframes), "matches": len(script_media)
         }
 
-    # 5. Sitemap player_loc / JSON-LD embedUrl / og:video / twitter:player
     for src_name, raw_val in (
         ("sitemap_player_loc", sitemap_meta.get("player_loc")),
         ("ld_embed", ld.get("embedUrl")),
@@ -927,7 +1344,6 @@ def find_video(soup, base, sitemap_meta=None):
         if u and not is_blocked_iframe(u):
             return u, classify_video_url(u), {"src": src_name, "iframes": len(raw_iframes)}
 
-    # 6. <iframe> tags (prioritize known video/embed hosts over unknown iframes)
     preferred_iframes = []
     other_iframes = []
     for sp in all_soups:
@@ -946,7 +1362,6 @@ def find_video(soup, base, sitemap_meta=None):
     if script_embeds:
         return script_embeds[0], "embed", {"src": "script_embed", "iframes": len(raw_iframes)}
 
-    # 7. <embed> / <object> / direct .mp4 anchor links
     for tag in soup.find_all(["embed", "object"]):
         u = absolute(base, tag.get("src") or tag.get("data"))
         if u and not is_blocked_iframe(u):
@@ -956,7 +1371,6 @@ def find_video(soup, base, sitemap_meta=None):
         if u and MEDIA_EXT_RE.search(u):
             return u, classify_video_url(u), {"src": "anchor_media", "iframes": len(raw_iframes)}
 
-    # 8. Fallback non-blocked iframe
     if ALLOW_FALLBACK_IFRAME and other_iframes:
         return other_iframes[0], "embed", {"src": "iframe_fallback", "iframes": len(raw_iframes)}
 
@@ -1042,7 +1456,7 @@ def scrape_page(url, sitemap_meta=None):
 
 
 # ---------------------------------------------------------------------------
-# Sync runner (with persistent status, live logs, and thread pool)
+# Sync runner (with persistent status, live logs, thread pool, & Log Channel)
 # ---------------------------------------------------------------------------
 sync_lock = threading.Lock()
 state_lock = threading.Lock()
@@ -1066,6 +1480,9 @@ status = {
         "sitemap_cache_minutes": SITEMAP_CACHE_MINUTES,
         "url_exclude_active": bool(URL_EXCLUDE),
         "sitemap_exclude_active": bool(SITEMAP_EXCLUDE),
+        "bot_enabled": bool(BOT_TOKEN),
+        "log_channel_enabled": bool(BOT_TOKEN and LOG_CHANNEL_ID),
+        "adsgram_block_id": ADSGRAM_BLOCK_ID,
     },
 }
 
@@ -1135,6 +1552,36 @@ def _scrape_one(url, vmeta):
         return "error", url, str(exc), {}
 
 
+def _send_sync_channel_log(result, added_items):
+    """Sends a clean summary + list of newly indexed videos to LOG_CHANNEL_ID."""
+    if not (BOT_TOKEN and LOG_CHANNEL_ID):
+        return
+    if result["added"] <= 0:
+        return
+    try:
+        total_db, playable_db = store.count_all()
+    except Exception:
+        total_db, playable_db = "?", "?"
+
+    lines = [
+        f"📥 <b>New Files Indexed (+{result['added']})</b>",
+        f"🎬 Playable: <b>{result['saved_playable']}</b> | 🔗 Link-only: <b>{result['saved_link_only']}</b> | ❌ Failed: <b>{result['failed']}</b>",
+        f"📦 Total DB: <b>{total_db}</b> (Playable: {playable_db}) | ⏳ Pending: <b>{result['pending']}</b>",
+    ]
+    if LOG_INDEX_TITLES > 0 and added_items:
+        lines.append("")
+        shown = added_items[:LOG_INDEX_TITLES]
+        for idx, it in enumerate(shown, 1):
+            vtype = (it.get("video_type") or "link").upper()
+            title = _esc((it.get("title") or "Untitled")[:75])
+            lines.append(f"{idx}. [{vtype}] {title}")
+        extra = len(added_items) - len(shown)
+        if extra > 0:
+            lines.append(f"<i>...aur {extra} aur naye files add hue.</i>")
+
+    send_log_async("\n".join(lines))
+
+
 def run_sync(force_refresh_sitemap=False):
     """Runs one batch. Caller must hold sync_lock."""
     with state_lock:
@@ -1143,6 +1590,7 @@ def run_sync(force_refresh_sitemap=False):
 
     added = saved_link_only = failed = skipped_no_video = 0
     reason_counts = Counter()
+    added_items = []
 
     try:
         if not SITEMAP_URL:
@@ -1196,11 +1644,13 @@ def run_sync(force_refresh_sitemap=False):
                                 store.save(item)
                                 saved_link_only += 1
                                 added += 1
+                                added_items.append(item)
                                 log.info("SAVED [link-only]: %s <- %s", item["title"][:60], url)
                                 _record_event("link", url, item["title"][:60])
                         else:
                             store.save(item)
                             added += 1
+                            added_items.append(item)
                             src_tag = dbg.get("src", item["video_type"])
                             log.info("SAVED [%s/%s]: %s <- %s", item["video_type"], src_tag, item["title"][:60], url)
                             _record_event("saved", url, f"{item['video_type']} ({src_tag})")
@@ -1223,12 +1673,14 @@ def run_sync(force_refresh_sitemap=False):
             status["last_result"] = result
             status["progress"] = "Idle"
         log.info("Sync done: %s", result)
+        _send_sync_channel_log(result, added_items)
     except Exception as exc:
         err = f"{type(exc).__name__}: {exc}"[:300]
         log.exception("Sync failed")
         with state_lock:
             status["last_error"] = err
             status["progress"] = "Error"
+        send_log_async(f"⚠️ <b>Sync Error</b>\n<code>{_esc(err)}</code>")
     finally:
         with state_lock:
             status.update(running=False, last_finished=now_iso())
@@ -1258,38 +1710,39 @@ def start_sync(force_refresh_sitemap=False):
 
 
 # ---------------------------------------------------------------------------
-# Fork-safe lazy scheduler startup (runs inside live Gunicorn worker PID)
+# Fork-safe lazy scheduler & webhook startup (inside live Gunicorn worker PID)
 # ---------------------------------------------------------------------------
 _sched_lock = threading.Lock()
 _sched_pid = None
 _scheduler = None
 
 
-def ensure_scheduler_started():
+def ensure_worker_started():
     global _sched_pid, _scheduler
-    if not ENABLE_SCHEDULER:
-        return
     pid = os.getpid()
-    if _sched_pid == pid and _scheduler is not None:
+    if _sched_pid == pid:
         return
     with _sched_lock:
-        if _sched_pid == pid and _scheduler is not None:
+        if _sched_pid == pid:
             return
-        sched = BackgroundScheduler(timezone="UTC")
-        job_options = {}
-        if SYNC_ON_STARTUP:
-            job_options["next_run_time"] = datetime.now(timezone.utc) + timedelta(seconds=5)
-        sched.add_job(
-            scheduled_sync, "interval", minutes=SYNC_INTERVAL_MINUTES,
-            max_instances=1, coalesce=True, **job_options,
-        )
-        sched.start()
-        _scheduler = sched
+        if ENABLE_SCHEDULER:
+            sched = BackgroundScheduler(timezone="UTC")
+            job_options = {}
+            if SYNC_ON_STARTUP:
+                job_options["next_run_time"] = datetime.now(timezone.utc) + timedelta(seconds=5)
+            sched.add_job(
+                scheduled_sync, "interval", minutes=SYNC_INTERVAL_MINUTES,
+                max_instances=1, coalesce=True, **job_options,
+            )
+            sched.start()
+            _scheduler = sched
+            log.info(
+                "Scheduler started cleanly inside worker PID %d (every %d min, batch %d)",
+                pid, SYNC_INTERVAL_MINUTES, BATCH_SIZE,
+            )
+        if BOT_TOKEN and WEBAPP_URL.startswith("https://"):
+            threading.Thread(target=setup_telegram_webhook, daemon=True).start()
         _sched_pid = pid
-        log.info(
-            "Scheduler started cleanly inside worker PID %d (every %d min, batch %d)",
-            pid, SYNC_INTERVAL_MINUTES, BATCH_SIZE,
-        )
 
 
 # ---------------------------------------------------------------------------
@@ -1301,7 +1754,7 @@ CORS(app, resources={r"/": {"origins": CORS_ORIGINS}, r"/api/*": {"origins": COR
 
 @app.before_request
 def _boot_hooks():
-    ensure_scheduler_started()
+    ensure_worker_started()
     if request.path.startswith("/admin") and not admin_enabled():
         abort(404)
 
@@ -1314,6 +1767,62 @@ def index():
 @app.get("/health")
 def health():
     return jsonify(status="ok")
+
+
+@app.get("/api/config")
+def public_config():
+    return jsonify(
+        adsgram_block_id=ADSGRAM_BLOCK_ID,
+        ad_cooldown_sec=ADSGRAM_COOLDOWN_SEC,
+        bot_enabled=bool(BOT_TOKEN),
+    )
+
+
+@app.post("/api/track-user")
+def track_user():
+    """Tracks Telegram Mini App visitors (verified via Telegram initData HMAC)."""
+    body = request.get_json(silent=True) or {}
+    init_data = body.get("initData", "")
+    if not isinstance(init_data, str) or not init_data.strip():
+        return jsonify(ok=False, reason="missing_init_data"), 200
+    if not BOT_TOKEN:
+        return jsonify(ok=False, reason="bot_token_not_configured"), 200
+
+    user_obj = verify_telegram_init_data(init_data)
+    if not user_obj:
+        return jsonify(ok=False, reason="invalid_signature"), 403
+
+    try:
+        is_new = record_telegram_user(user_obj, source="miniapp")
+        return jsonify(ok=True, is_new=is_new), 200
+    except Exception:
+        log.exception("Failed to track miniapp user")
+        return jsonify(ok=False, reason="db_error"), 500
+
+
+@app.post("/telegram/webhook")
+def telegram_webhook():
+    if not BOT_TOKEN:
+        abort(404)
+    if WEBHOOK_SECRET:
+        sent_secret = request.headers.get("X-Telegram-Bot-Api-Secret-Token", "")
+        if not hmac.compare_digest(sent_secret, WEBHOOK_SECRET):
+            abort(403)
+    update = request.get_json(silent=True)
+    if update:
+        threading.Thread(target=handle_telegram_update, args=(update,), daemon=True).start()
+    return jsonify(ok=True), 200
+
+
+@app.route("/api/bot/setup", methods=["GET", "POST"])
+def bot_setup():
+    if SYNC_TOKEN:
+        given = request.headers.get("X-Sync-Token") or request.args.get("token", "")
+        if given != SYNC_TOKEN and not is_admin():
+            return jsonify(error="unauthorized"), 401
+    base = WEBAPP_URL or request.url_root.rstrip("/").replace("http://", "https://", 1)
+    res = setup_telegram_webhook(base)
+    return jsonify(webhook_base=base, telegram_response=res), (200 if res.get("ok") else 400)
 
 
 @app.get("/api/videos")
@@ -1375,13 +1884,15 @@ def sync_status():
         total, playable = store.count_all()
         fail_count = store.failure_count()
         fail_summary = store.failure_summary()
+        user_count = store.count_users()
     except Exception:
-        total = playable = fail_count = 0
+        total = playable = fail_count = user_count = 0
         fail_summary = {}
     return jsonify(
         database=store.name,
         stored_total=total,
         stored_playable=playable,
+        users_total=user_count,
         failed_or_blocked_count=fail_count,
         failure_summary=fail_summary,
         **snap,
@@ -1389,7 +1900,7 @@ def sync_status():
 
 
 # ---------------------------------------------------------------------------
-# Admin panel (password protected via ADMIN_EMAIL + ADMIN_PASSWORD)
+# Web Admin panel (password protected via ADMIN_EMAIL + ADMIN_PASSWORD)
 # ---------------------------------------------------------------------------
 app.config.update(
     SECRET_KEY=SECRET_KEY or secrets.token_hex(32),
@@ -1410,7 +1921,7 @@ body{font-family:system-ui,sans-serif;background:#0f1117;color:#e8e8ef;margin:0 
 h1{font-size:1.3rem}h2{font-size:1rem;margin-top:0}
 input{background:#0f1117;color:#e8e8ef;border:1px solid #333848;border-radius:8px;padding:10px;max-width:100%;box-sizing:border-box}
 button{background:#4f6df5;color:#fff;border:0;border-radius:8px;padding:10px 14px;cursor:pointer;font-weight:600}
-button.red{background:#d64545}button.orange{background:#c97b2c}
+button.red{background:#d64545}button.orange{background:#c97b2c}button.green{background:#25855a}
 form{display:inline-block;margin:4px 4px 4px 0}
 .bar{background:#0f1117;border-radius:8px;height:18px;overflow:hidden}
 .bar div{background:{{ '#d64545' if percent|default(0) > 80 else '#35b67a' }};height:100%}
@@ -1435,8 +1946,15 @@ form{display:inline-block;margin:4px 4px 4px 0}
 <div class="card"><h2>Storage ({{ scope }})</h2>
 <div class="bar"><div style="width:{{ [percent, 100]|min }}%"></div></div>
 <p><b>{{ percent }}% full</b> &middot; {{ used }} MB of {{ limit_mb }} MB &middot; {{ free }} MB free</p>
-<p>Database: {{ db_name }} &middot; Total Saved: <b>{{ video_count }}</b> (Playable: {{ playable_count }}) &middot; Failed/Blocked: {{ failed_count }}</p>
+<p>Database: {{ db_name }} &middot; Videos: <b>{{ video_count }}</b> (Playable: {{ playable_count }}) &middot; Users: <b>{{ user_count }}</b> &middot; Failed: {{ failed_count }}</p>
 {% if fail_summary %}<p style="font-size:13px;color:#aeb6c8">Reasons: {{ fail_summary }}</p>{% endif %}</div>
+
+<div class="card"><h2>Telegram Bot &amp; Ads</h2>
+<p>Bot: <b>{{ 'ON' if bot_on else 'OFF (set BOT_TOKEN)' }}</b> &middot; Log Channel: <b>{{ 'ON' if log_ch_on else 'OFF (set LOG_CHANNEL_ID)' }}</b><br>
+AdsGram Block ID: <code>{{ adsgram_id or 'disabled' }}</code></p>
+<form method="post" action="{{ url_for('admin_action') }}"><input type="hidden" name="csrf" value="{{ csrf }}">
+<button class="green" name="do" value="setup_webhook">Register Bot Webhook</button>
+<button name="do" value="test_log">Test Log Channel</button></form></div>
 
 <div class="card"><h2>Sync</h2>
 <p>Auto sync: <b>{{ 'PAUSED' if paused else 'ON' }}</b> (every {{ interval }} min, batch {{ batch }}, workers {{ workers }})<br>
@@ -1456,9 +1974,9 @@ Last result: {{ st.last_result or '-' }}
 {% endfor %}</div>
 {% endif %}
 
-<div class="card"><h2>Delete ALL data</h2>
-<p>Saare videos aur failed links hamesha ke liye delete honge. Confirm karne ke liye DELETE likho.</p>
-<form method="post" action="{{ url_for('admin_action') }}" onsubmit="return confirm('Pakka? Sab delete ho jayega.')">
+<div class="card"><h2>Delete ALL videos</h2>
+<p>Saare videos aur failed links hamesha ke liye delete honge (users list safe rahegi). Confirm karne ke liye DELETE likho.</p>
+<form method="post" action="{{ url_for('admin_action') }}" onsubmit="return confirm('Pakka? Sab videos delete ho jayenge.')">
 <input type="hidden" name="csrf" value="{{ csrf }}">
 <p><input name="confirm" placeholder="DELETE" autocomplete="off"></p>
 <p><label><input type="checkbox" name="pause" checked> Auto sync band karo (warna sab dobara scrape hoga)</label></p>
@@ -1528,6 +2046,7 @@ def admin():
         fail_summary = store.failure_summary()
         paused = store.get_paused()
         video_count, playable_count = store.count_all()
+        user_count = store.count_users()
     except Exception:
         log.exception("Dashboard query failed")
         return "Database unavailable. Render logs check karo.", 503
@@ -1539,9 +2058,11 @@ def admin():
         free=round(max(0, DB_LIMIT_MB - used_mb), 2),
         percent=round(used_mb * 100 / DB_LIMIT_MB, 2),
         db_name=store.name, video_count=video_count, playable_count=playable_count,
-        failed_count=failed_count, fail_summary=fail_summary,
+        user_count=user_count, failed_count=failed_count, fail_summary=fail_summary,
         paused=paused, st=get_status_snapshot(),
         interval=SYNC_INTERVAL_MINUTES, batch=BATCH_SIZE, workers=SCRAPE_WORKERS,
+        bot_on=bool(BOT_TOKEN), log_ch_on=bool(BOT_TOKEN and LOG_CHANNEL_ID),
+        adsgram_id=ADSGRAM_BLOCK_ID,
     )
 
 
@@ -1598,7 +2119,7 @@ def delete_everything(pause):
                 _recent_events.clear()
                 status["recent_events"] = []
             _persist_status()
-            flash("Saara data delete ho gaya.")
+            flash("Saare videos delete ho gaye.")
         finally:
             sync_lock.release()
     finally:
@@ -1621,6 +2142,16 @@ def admin_action():
                 f"{cleared} failed links reset ho gaye."
                 + (" Sync shuru!" if started else " Sync pehle se chal raha hai.")
             )
+        elif action == "setup_webhook":
+            base = WEBAPP_URL or request.url_root.rstrip("/").replace("http://", "https://", 1)
+            res = setup_telegram_webhook(base)
+            flash(f"Webhook: {'Registered!' if res.get('ok') else res.get('description') or res.get('error')}")
+        elif action == "test_log":
+            if BOT_TOKEN and LOG_CHANNEL_ID:
+                send_log_async("✅ <b>Test Log</b>\nLog channel bilkul sahi connected hai!")
+                flash("Test log bhej diya gaya hai. Apna Log Channel check karo.")
+            else:
+                flash("BOT_TOKEN aur LOG_CHANNEL_ID dono set karo.")
         elif action in ("pause", "resume"):
             store.set_paused(action == "pause")
         elif action == "delete_one":
@@ -1642,5 +2173,5 @@ def admin_action():
 
 
 if __name__ == "__main__":
-    ensure_scheduler_started()
+    ensure_worker_started()
     app.run(host="0.0.0.0", port=PORT)
