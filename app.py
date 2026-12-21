@@ -18,7 +18,7 @@ import requests
 from apscheduler.schedulers.background import BackgroundScheduler
 from bs4 import BeautifulSoup
 from flask import (Flask, abort, flash, jsonify, redirect, render_template_string,
-                   request, session, url_for)
+                   request, send_from_directory, session, url_for)
 from flask_cors import CORS
 from lxml import etree
 from werkzeug.exceptions import HTTPException
@@ -634,6 +634,11 @@ CORS(app, resources={r"/": {"origins": CORS_ORIGINS}, r"/api/*": {"origins": COR
 
 
 @app.get("/")
+def index():
+    return send_from_directory(".", "index.html")
+
+
+@app.get("/health")
 def health():
     return jsonify(status="ok")
 
