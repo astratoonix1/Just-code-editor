@@ -5,6 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
   <title>Video Hub</title>
   <script src="https://telegram.org/js/telegram-web-app.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/hls.js@1"></script>
   <style>
     :root {
       --bg: #0d0f14;
@@ -13,6 +14,7 @@
       --text: #f1f3f9;
       --muted: #9aa3b2;
       --accent: #5b7cfa;
+      --ok: #2ea86f;
     }
     * { box-sizing: border-box; margin: 0; padding: 0; }
     body {
@@ -20,22 +22,23 @@
       background: var(--bg);
       color: var(--text);
       min-height: 100vh;
-      padding-bottom: 32px;
+      padding-bottom: 36px;
     }
     header {
       position: sticky;
       top: 0;
       z-index: 20;
-      background: rgba(13, 15, 20, 0.94);
+      background: rgba(13, 15, 20, 0.95);
       backdrop-filter: blur(10px);
       border-bottom: 1px solid var(--border);
-      padding: 12px 14px;
+      padding: 12px 14px 10px;
     }
     .header-top {
       display: flex;
       justify-content: space-between;
       align-items: center;
       margin-bottom: 10px;
+      gap: 8px;
     }
     .brand {
       font-size: 1.1rem;
@@ -43,12 +46,14 @@
       letter-spacing: 0.3px;
     }
     .count {
-      font-size: 0.8rem;
+      font-size: 0.78rem;
       color: var(--muted);
+      text-align: right;
     }
     .search-box {
       display: flex;
       gap: 8px;
+      margin-bottom: 10px;
     }
     .search-box input {
       flex: 1;
@@ -56,25 +61,66 @@
       color: var(--text);
       border: 1px solid var(--border);
       border-radius: 10px;
-      padding: 10px 12px;
+      padding: 9px 12px;
       font-size: 0.95rem;
       outline: none;
     }
-    .search-box input:focus {
-      border-color: var(--accent);
-    }
+    .search-box input:focus { border-color: var(--accent); }
     .search-box button {
       background: var(--accent);
       color: #fff;
       border: none;
       border-radius: 10px;
-      padding: 0 16px;
+      padding: 0 15px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .toolbar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    .pills {
+      display: flex;
+      gap: 6px;
+    }
+    .pill {
+      background: var(--card);
+      color: var(--muted);
+      border: 1px solid var(--border);
+      border-radius: 999px;
+      padding: 5px 12px;
+      font-size: 0.8rem;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .pill.active {
+      background: var(--accent);
+      color: #fff;
+      border-color: var(--accent);
+    }
+    .sync-bar {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      font-size: 0.76rem;
+      color: var(--muted);
+    }
+    .refresh-btn {
+      background: var(--card);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 5px 10px;
+      font-size: 0.78rem;
       font-weight: 600;
       cursor: pointer;
     }
     main {
       padding: 14px;
-      max-width: 960px;
+      max-width: 980px;
       margin: 0 auto;
     }
     .grid {
@@ -107,32 +153,45 @@
       object-fit: cover;
       display: block;
     }
+    .type-badge {
+      position: absolute;
+      top: 6px;
+      right: 6px;
+      background: rgba(0, 0, 0, 0.72);
+      color: #fff;
+      font-size: 0.65rem;
+      font-weight: 700;
+      padding: 2px 6px;
+      border-radius: 5px;
+      letter-spacing: 0.4px;
+      border: 1px solid rgba(255, 255, 255, 0.15);
+    }
+    .type-badge.mp4, .type-badge.hls { background: rgba(46, 168, 111, 0.88); }
+    .type-badge.embed { background: rgba(91, 124, 250, 0.88); }
     .play-badge {
       position: absolute;
       inset: 0;
       display: flex;
       align-items: center;
       justify-content: center;
-      background: rgba(0, 0, 0, 0.28);
+      background: rgba(0, 0, 0, 0.25);
     }
     .play-circle {
-      width: 40px;
-      height: 40px;
+      width: 38px;
+      height: 38px;
       border-radius: 50%;
       background: rgba(0, 0, 0, 0.72);
       border: 2px solid #fff;
       display: flex;
       align-items: center;
       justify-content: center;
-      font-size: 16px;
+      font-size: 14px;
       color: #fff;
       padding-left: 3px;
     }
-    .card-body {
-      padding: 9px 10px;
-    }
+    .card-body { padding: 9px 10px; }
     .card-title {
-      font-size: 0.86rem;
+      font-size: 0.84rem;
       line-height: 1.35;
       display: -webkit-box;
       -webkit-line-clamp: 2;
@@ -144,7 +203,8 @@
       text-align: center;
       padding: 40px 16px;
       color: var(--muted);
-      font-size: 0.95rem;
+      font-size: 0.92rem;
+      line-height: 1.5;
     }
     .load-more-wrap {
       text-align: center;
@@ -156,7 +216,7 @@
       border: 1px solid var(--border);
       border-radius: 10px;
       padding: 11px 24px;
-      font-size: 0.92rem;
+      font-size: 0.9rem;
       font-weight: 600;
       cursor: pointer;
     }
@@ -190,7 +250,7 @@
       border-bottom: 1px solid var(--border);
     }
     .modal-title {
-      font-size: 0.95rem;
+      font-size: 0.93rem;
       font-weight: 600;
       white-space: nowrap;
       overflow: hidden;
@@ -202,7 +262,7 @@
       border: none;
       border-radius: 8px;
       padding: 6px 12px;
-      font-size: 0.85rem;
+      font-size: 0.84rem;
       cursor: pointer;
       flex-shrink: 0;
     }
@@ -210,6 +270,10 @@
       width: 100%;
       aspect-ratio: 16 / 9;
       background: #000;
+      position: relative;
+      display: flex;
+      align-items: center;
+      justify-content: center;
     }
     .player-area video,
     .player-area iframe {
@@ -218,13 +282,35 @@
       border: 0;
       display: block;
     }
+    .fallback-panel {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 12px;
+      padding: 20px;
+      text-align: center;
+      color: #cfd5e2;
+      font-size: 0.9rem;
+    }
+    .open-btn {
+      background: var(--accent);
+      color: #fff;
+      text-decoration: none;
+      padding: 10px 18px;
+      border-radius: 10px;
+      font-weight: 600;
+      font-size: 0.88rem;
+      display: inline-block;
+    }
     .modal-foot {
       display: flex;
       justify-content: space-between;
       align-items: center;
       padding: 10px 14px;
-      font-size: 0.82rem;
+      font-size: 0.8rem;
       color: var(--muted);
+      gap: 8px;
     }
     .modal-foot a {
       color: var(--accent);
@@ -244,6 +330,16 @@
       <input type="text" id="searchInput" placeholder="Search videos..." autocomplete="off" />
       <button type="submit">Search</button>
     </form>
+    <div class="toolbar">
+      <div class="pills">
+        <button class="pill active" id="pillAll" type="button">All</button>
+        <button class="pill" id="pillPlayable" type="button">Playable Only</button>
+      </div>
+      <div class="sync-bar">
+        <span id="syncText"></span>
+        <button class="refresh-btn" id="refreshBtn" type="button">Refresh</button>
+      </div>
+    </div>
   </header>
 
   <main>
@@ -281,6 +377,10 @@
     const loadMoreBtn = document.getElementById("loadMoreBtn");
     const searchForm = document.getElementById("searchForm");
     const searchInput = document.getElementById("searchInput");
+    const pillAll = document.getElementById("pillAll");
+    const pillPlayable = document.getElementById("pillPlayable");
+    const refreshBtn = document.getElementById("refreshBtn");
+    const syncText = document.getElementById("syncText");
 
     const modal = document.getElementById("playerModal");
     const modalTitle = document.getElementById("modalTitle");
@@ -292,7 +392,9 @@
     let currentPage = 1;
     let totalPages = 1;
     let currentSearch = "";
+    let playableOnly = false;
     let isLoading = false;
+    let hlsInstance = null;
 
     const FALLBACK_THUMB =
       "data:image/svg+xml;charset=UTF-8," +
@@ -301,6 +403,35 @@
         '<rect width="320" height="200" fill="#171a23"/>' +
         '<text x="50%" y="50%" fill="#6c7589" font-family="sans-serif" font-size="16" text-anchor="middle" dy=".3em">No Thumbnail</text></svg>'
       );
+
+    function safeHttpUrl(raw) {
+      if (!raw || typeof raw !== "string") return "";
+      try {
+        const u = new URL(raw, window.location.origin);
+        return (u.protocol === "http:" || u.protocol === "https:") ? u.href : "";
+      } catch {
+        return "";
+      }
+    }
+
+    async function fetchStatus() {
+      try {
+        const res = await fetch("/api/status");
+        if (!res.ok) return;
+        const st = await res.json();
+        if (st.running) {
+          syncText.textContent = st.progress || "Syncing...";
+        } else if (st.last_error) {
+          syncText.textContent = "Sync error";
+        } else if (st.last_result && st.last_result.pending > 0) {
+          syncText.textContent = `${st.last_result.pending} pending`;
+        } else {
+          syncText.textContent = "";
+        }
+      } catch {
+        syncText.textContent = "";
+      }
+    }
 
     async function fetchVideos(reset = false) {
       if (isLoading) return;
@@ -320,22 +451,29 @@
       try {
         const params = new URLSearchParams({
           page: currentPage,
-          limit: 20,
-          search: currentSearch
+          limit: 24,
+          search: currentSearch,
+          playable: playableOnly ? "1" : "0"
         });
         const res = await fetch(`/api/videos?${params.toString()}`);
         if (!res.ok) throw new Error("API error");
         const data = await res.json();
 
         totalPages = data.total_pages || 1;
-        totalCount.textContent = `${data.total || 0} videos`;
+        const allC = data.all_count ?? data.total ?? 0;
+        const playC = data.playable_count ?? allC;
+        totalCount.textContent = playableOnly
+          ? `${data.total} playable`
+          : `${allC} total (${playC} playable)`;
 
         const items = data.results || [];
         if (reset && items.length === 0) {
           statusBox.style.display = "block";
           statusBox.textContent = currentSearch
             ? "Is search se koi video nahi mila."
-            : "Abhi database mein koi video nahi hai. Thodi der baad refresh karein.";
+            : playableOnly
+              ? "Direct playable video abhi kam hain. 'All' tap karke saare saved posts dekhein."
+              : "Abhi sync chal raha hai ya database khali hai. Thodi der baad Refresh dabayein.";
           loadMoreWrap.style.display = "none";
           return;
         }
@@ -350,12 +488,22 @@
         } else {
           loadMoreWrap.style.display = "none";
         }
-      } catch (err) {
+      } catch {
         statusBox.style.display = "block";
-        statusBox.textContent = "Data load karne mein error aaya. Page reload karein.";
+        statusBox.textContent = "Data load karne mein error aaya. Refresh try karein.";
       } finally {
         isLoading = false;
       }
+    }
+
+    function getBadgeInfo(video) {
+      const hasUrl = Boolean(safeHttpUrl(video.video_url));
+      if (!hasUrl || video.video_type === "link") return { label: "WEB", cls: "link" };
+      if (video.video_type === "hls" || (video.video_url || "").toLowerCase().includes(".m3u8")) {
+        return { label: "HLS", cls: "hls" };
+      }
+      if (video.video_type === "video") return { label: "MP4", cls: "mp4" };
+      return { label: "EMBED", cls: "embed" };
     }
 
     function renderCard(video) {
@@ -366,18 +514,24 @@
       thumbWrap.className = "thumb-wrap";
 
       const img = document.createElement("img");
-      img.src = video.thumbnail || FALLBACK_THUMB;
+      img.src = safeHttpUrl(video.thumbnail) || FALLBACK_THUMB;
       img.alt = video.title || "Video";
       img.loading = "lazy";
       img.referrerPolicy = "no-referrer";
       img.onerror = () => { img.src = FALLBACK_THUMB; };
 
-      const badge = document.createElement("div");
-      badge.className = "play-badge";
-      badge.innerHTML = '<div class="play-circle">&#9658;</div>';
+      const badgeInfo = getBadgeInfo(video);
+      const tBadge = document.createElement("div");
+      tBadge.className = `type-badge ${badgeInfo.cls}`;
+      tBadge.textContent = badgeInfo.label;
+
+      const playBadge = document.createElement("div");
+      playBadge.className = "play-badge";
+      playBadge.innerHTML = '<div class="play-circle">&#9658;</div>';
 
       thumbWrap.appendChild(img);
-      thumbWrap.appendChild(badge);
+      thumbWrap.appendChild(tBadge);
+      thumbWrap.appendChild(playBadge);
 
       const body = document.createElement("div");
       body.className = "card-body";
@@ -392,27 +546,81 @@
       grid.appendChild(card);
     }
 
+    function showFallback(message, originalUrl) {
+      playerArea.innerHTML = "";
+      const wrap = document.createElement("div");
+      wrap.className = "fallback-panel";
+      const msg = document.createElement("div");
+      msg.textContent = message;
+      wrap.appendChild(msg);
+      if (originalUrl) {
+        const a = document.createElement("a");
+        a.className = "open-btn";
+        a.href = originalUrl;
+        a.target = "_blank";
+        a.rel = "noreferrer";
+        a.textContent = "Watch on Original Site";
+        wrap.appendChild(a);
+      }
+      playerArea.appendChild(wrap);
+    }
+
+    function destroyHls() {
+      if (hlsInstance) {
+        hlsInstance.destroy();
+        hlsInstance = null;
+      }
+    }
+
     function openPlayer(video) {
+      destroyHls();
+      const orig = safeHttpUrl(video.source_url);
+      const vurl = safeHttpUrl(video.video_url);
+
       modalTitle.textContent = video.title || "Video";
-      sourceLink.href = video.source_url || "#";
+      sourceLink.href = orig || "#";
+      sourceLink.style.display = orig ? "inline" : "none";
       playerArea.innerHTML = "";
 
-      if (!video.video_url) {
-        modalType.textContent = "Direct link nahi mila";
-        playerArea.innerHTML =
-          '<div style="display:flex;height:100%;align-items:center;justify-content:center;color:#9aa3b2;padding:16px;text-align:center;">Is page par playable video link nahi mila. Neeche "Open Original" par click karein.</div>';
-      } else if (video.video_type === "video") {
-        modalType.textContent = "Direct Video";
+      if (!vurl || video.video_type === "link") {
+        modalType.textContent = "External Page";
+        showFallback("Is video ka player direct embed block karta hai. Neeche button se original page par dekhein.", orig);
+      } else if (video.video_type === "hls" || vurl.toLowerCase().includes(".m3u8")) {
+        modalType.textContent = "HLS Stream";
         const vid = document.createElement("video");
-        vid.src = video.video_url;
         vid.controls = true;
         vid.autoplay = true;
         vid.playsInline = true;
+        vid.setAttribute("referrerpolicy", "no-referrer");
+        vid.onerror = () => showFallback("Stream yahan play nahi hua (hotlink block ho sakta hai).", orig);
+        playerArea.appendChild(vid);
+
+        if (window.Hls && window.Hls.isSupported()) {
+          hlsInstance = new window.Hls();
+          hlsInstance.loadSource(vurl);
+          hlsInstance.attachMedia(vid);
+          hlsInstance.on(window.Hls.Events.ERROR, (_, data) => {
+            if (data.fatal) showFallback("HLS stream load nahi hua. Original site par dekhein.", orig);
+          });
+        } else if (vid.canPlayType("application/vnd.apple.mpegurl")) {
+          vid.src = vurl;
+        } else {
+          showFallback("Browser HLS play nahi kar pa raha. Original site par dekhein.", orig);
+        }
+      } else if (video.video_type === "video") {
+        modalType.textContent = "Direct Video (MP4)";
+        const vid = document.createElement("video");
+        vid.src = vurl;
+        vid.controls = true;
+        vid.autoplay = true;
+        vid.playsInline = true;
+        vid.setAttribute("referrerpolicy", "no-referrer");
+        vid.onerror = () => showFallback("Direct video yahan block ho gaya hai. Original site par dekhein.", orig);
         playerArea.appendChild(vid);
       } else {
         modalType.textContent = "Embedded Player";
         const iframe = document.createElement("iframe");
-        iframe.src = video.video_url;
+        iframe.src = vurl;
         iframe.allowFullscreen = true;
         iframe.allow = "autoplay; fullscreen; picture-in-picture";
         iframe.referrerPolicy = "no-referrer";
@@ -423,6 +631,7 @@
     }
 
     function closePlayerModal() {
+      destroyHls();
       modal.classList.remove("open");
       playerArea.innerHTML = "";
     }
@@ -438,12 +647,34 @@
       fetchVideos(true);
     });
 
+    pillAll.addEventListener("click", () => {
+      if (!playableOnly) return;
+      playableOnly = false;
+      pillAll.classList.add("active");
+      pillPlayable.classList.remove("active");
+      fetchVideos(true);
+    });
+
+    pillPlayable.addEventListener("click", () => {
+      if (playableOnly) return;
+      playableOnly = true;
+      pillPlayable.classList.add("active");
+      pillAll.classList.remove("active");
+      fetchVideos(true);
+    });
+
+    refreshBtn.addEventListener("click", () => {
+      fetchVideos(true);
+      fetchStatus();
+    });
+
     loadMoreBtn.addEventListener("click", () => {
       currentPage += 1;
       fetchVideos(false);
     });
 
     fetchVideos(true);
+    fetchStatus();
   </script>
 </body>
 </html>
