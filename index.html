@@ -23,7 +23,7 @@
       background: var(--bg);
       color: var(--text);
       min-height: 100vh;
-      padding-bottom: 36px;
+      padding-bottom: 96px;
     }
     header {
       position: sticky;
@@ -242,67 +242,49 @@
       animation: spin 0.8s linear infinite;
     }
     @keyframes spin { to { transform: rotate(360deg); } }
-    .modal {
-      position: fixed;
-      inset: 0;
-      z-index: 50;
-      background: rgba(0, 0, 0, 0.92);
-      display: none;
-      flex-direction: column;
-      justify-content: center;
-      padding: 12px;
+    .watch { position: fixed; inset: 0; z-index: 50; background: var(--bg); display: none; flex-direction: column; }
+    .watch.open { display: flex; }
+    .watch-bar { display: flex; justify-content: space-between; align-items: center; gap: 8px;
+      padding: calc(8px + var(--tg-safe-area-inset-top, 0px) + var(--tg-content-safe-area-inset-top, 0px)) 12px 8px; background: #000; }
+    .wbtn { background: #222736; color: #fff; border: 0; border-radius: 999px; padding: 8px 14px; font-weight: 600; cursor: pointer; }
+    .player-wrap { position: relative; background: #000; width: 100%; aspect-ratio: 16 / 9; max-height: 60vh; flex-shrink: 0; }
+    .player-area { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; }
+    .player-area video, .player-area iframe { width: 100%; height: 100%; border: 0; display: block; }
+    .exit-land { display: none; position: absolute; top: 10px; right: 10px; z-index: 2; opacity: .8; }
+    .player-wrap.land { position: fixed; z-index: 55; top: 0; left: 0; width: 100vw; height: 100vh; max-height: none; aspect-ratio: auto; }
+    .player-wrap.land .exit-land { display: block; }
+    @media (orientation: portrait) {
+      .player-wrap.land { width: 100vh; height: 100vw; left: 100vw; transform-origin: top left; transform: rotate(90deg); }
     }
-    .modal.open { display: flex; }
-    .modal-box {
-      width: 100%;
-      max-width: 820px;
-      margin: 0 auto;
-      background: var(--card);
-      border: 1px solid var(--border);
-      border-radius: 14px;
-      overflow: hidden;
-    }
-    .modal-head {
-      display: flex;
-      justify-content: space-between;
-      align-items: center;
-      gap: 10px;
-      padding: 12px 14px;
-      border-bottom: 1px solid var(--border);
-    }
-    .modal-title {
-      font-size: 0.93rem;
-      font-weight: 600;
-      white-space: nowrap;
-      overflow: hidden;
-      text-overflow: ellipsis;
-    }
-    .close-btn {
-      background: #2b3040;
-      color: #fff;
-      border: none;
-      border-radius: 8px;
-      padding: 6px 12px;
-      font-size: 0.84rem;
-      cursor: pointer;
-      flex-shrink: 0;
-    }
-    .player-area {
-      width: 100%;
-      aspect-ratio: 16 / 9;
-      background: #000;
-      position: relative;
-      display: flex;
-      align-items: center;
-      justify-content: center;
-    }
-    .player-area video,
-    .player-area iframe {
-      width: 100%;
-      height: 100%;
-      border: 0;
-      display: block;
-    }
+    .watch-info { flex: 1; overflow-y: auto; padding: 14px 14px 40px; max-width: 980px; width: 100%; margin: 0 auto; }
+    .watch-info h1 { font-size: 1.15rem; line-height: 1.35; margin-bottom: 8px; }
+    .chips { display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 12px; }
+    .chip { font-size: .72rem; font-weight: 700; padding: 3px 9px; border-radius: 6px; background: #222736; color: var(--muted); }
+    .chip.gold { background: linear-gradient(90deg,#f7b733,#fc4a1a); color: #fff; }
+    .actions { display: flex; gap: 8px; margin-bottom: 14px; }
+    .actions .wbtn { flex: 1; }
+    .desc { color: #c3cadb; font-size: .9rem; line-height: 1.55; margin-bottom: 16px; }
+    .neon { position: relative; border-radius: 16px; padding: 2px; overflow: hidden; margin-bottom: 18px; }
+    .neon::before { content: ""; position: absolute; left: -50%; top: 50%; width: 200%; aspect-ratio: 1; margin-top: -100%; background: conic-gradient(#ff2d75,#ffb400,#2dffb3,#2d9bff,#b52dff,#ff2d75); animation: spin 4s linear infinite; }
+    .neon span { position: relative; display: block; text-align: center; background: #12141d; border-radius: 14px; padding: 22px 12px;
+      font-size: 1.25rem; font-weight: 800; letter-spacing: 1px; animation: glow 1.8s ease-in-out infinite alternate; }
+    @keyframes glow { from { text-shadow: 0 0 6px #ff2d75; } to { text-shadow: 0 0 18px #2d9bff, 0 0 30px #b52dff; } }
+    .more-title { font-weight: 700; margin-bottom: 10px; }
+    .premium-bar { position: fixed; left: 12px; right: 12px; bottom: calc(12px + var(--tg-safe-area-inset-bottom, 0px)); z-index: 30;
+      border: 0; border-radius: 14px; padding: 14px; font-size: 1rem; font-weight: 800; color: #fff; cursor: pointer;
+      background: linear-gradient(90deg,#f7b733,#fc4a1a,#e52e71,#f7b733); background-size: 300% 100%; animation: flow 4s linear infinite;
+      box-shadow: 0 6px 24px rgba(252,74,26,.45); }
+    @keyframes flow { to { background-position: 300% 0; } }
+    .sheet { position: fixed; inset: 0; z-index: 58; background: rgba(0,0,0,.75); display: none; align-items: flex-end; }
+    .sheet.open { display: flex; }
+    .sheet-box { width: 100%; max-width: 520px; margin: 0 auto; background: var(--card); border-radius: 22px 22px 0 0; padding: 20px 16px 30px; }
+    .sheet-box h2 { text-align: center; margin-bottom: 4px; }
+    .sheet-box p { text-align: center; color: var(--muted); font-size: .85rem; margin-bottom: 14px; }
+    .plan { display: flex; justify-content: space-between; width: 100%; margin-bottom: 10px; padding: 16px; border-radius: 14px;
+      border: 1px solid #5a4320; background: linear-gradient(135deg,#2a2233,#1b1e2a); color: #fff; font-size: 1rem; font-weight: 700; cursor: pointer; }
+    .plan b { color: #ffc24d; font-size: 1.15rem; }
+    .sheet-box .wbtn { width: 100%; }
+    @media (prefers-reduced-motion: reduce) { .neon::before, .neon span, .premium-bar { animation: none; } }
     .fallback-panel {
       display: flex;
       flex-direction: column;
@@ -323,20 +305,6 @@
       font-weight: 600;
       font-size: 0.88rem;
       display: inline-block;
-    }
-    .modal-foot {
-      display: flex;
-      justify-content: space-between;
-      align-items: center;
-      padding: 10px 14px;
-      font-size: 0.8rem;
-      color: var(--muted);
-      gap: 8px;
-    }
-    .modal-foot a {
-      color: var(--accent);
-      text-decoration: none;
-      font-weight: 600;
     }
   </style>
 </head>
@@ -377,18 +345,39 @@
     <div>Ad load ho raha hai... Video turant start hoga</div>
   </div>
 
-  <!-- Video Player Modal -->
-  <div class="modal" id="playerModal">
-    <div class="modal-box">
-      <div class="modal-head">
-        <div class="modal-title" id="modalTitle">Video</div>
-        <button class="close-btn" id="closeModal">Close</button>
-      </div>
+  <button class="premium-bar" id="premiumBtn" type="button">&#128142; Buy Premium</button>
+
+  <!-- Watch page -->
+  <div class="watch" id="watch">
+    <div class="watch-bar">
+      <button class="wbtn" id="closeWatch" type="button">&#8592; Back</button>
+      <button class="wbtn" id="rotateBtn" type="button">&#8635; Rotate / Full screen</button>
+    </div>
+    <div class="player-wrap" id="playerWrap">
       <div class="player-area" id="playerArea"></div>
-      <div class="modal-foot">
-        <span id="modalType"></span>
-        <a id="sourceLink" href="#" target="_blank" rel="noreferrer">Open Original</a>
+      <button class="wbtn exit-land" id="exitLand" type="button">&#10005; Exit</button>
+    </div>
+    <div class="watch-info" id="watchInfo">
+      <h1 id="watchTitle"></h1>
+      <div class="chips"><span class="chip" id="watchType"></span><span class="chip" id="watchDate"></span><span class="chip gold" id="watchPremium"></span></div>
+      <div class="actions">
+        <button class="wbtn" id="watchPremiumBtn" type="button">&#128142; Premium</button>
+        <button class="wbtn" id="sourceBtn" type="button">Open Original</button>
       </div>
+      <div class="desc" id="watchDesc"></div>
+      <div class="neon"><span id="promoText">Delicious Tasty Restaurant</span></div>
+      <div class="more-title">Aur videos</div>
+      <div class="grid" id="moreGrid"></div>
+    </div>
+  </div>
+
+  <!-- Premium plans -->
+  <div class="sheet" id="sheet">
+    <div class="sheet-box">
+      <h2>&#128142; Go Premium</h2>
+      <p>Bina ads ke dekhein. Plan chunein, admin se baat hogi.</p>
+      <div id="planList"></div>
+      <button class="wbtn" id="closeSheet" type="button">Baad mein</button>
     </div>
   </div>
 
@@ -411,13 +400,16 @@
     const refreshBtn = document.getElementById("refreshBtn");
     const syncText = document.getElementById("syncText");
 
-    const adOverlay = document.getElementById("adOverlay");
-    const modal = document.getElementById("playerModal");
-    const modalTitle = document.getElementById("modalTitle");
-    const playerArea = document.getElementById("playerArea");
-    const modalType = document.getElementById("modalType");
-    const sourceLink = document.getElementById("sourceLink");
-    const closeModal = document.getElementById("closeModal");
+    const $ = (id) => document.getElementById(id);
+    const adOverlay = $("adOverlay");
+    const watch = $("watch");
+    const playerArea = $("playerArea");
+    const playerWrap = $("playerWrap");
+    const sheet = $("sheet");
+    let plans = [];
+    let loadedVideos = [];
+    let openToken = 0;
+    let sourceUrl = "";
 
     let currentPage = 1;
     let totalPages = 1;
@@ -453,6 +445,9 @@
         if (!res.ok) return;
         const cfg = await res.json();
         adCooldownSec = Number(cfg.ad_cooldown_sec || 0);
+        plans = cfg.plans || [];
+        if (cfg.promo_text) $("promoText").textContent = cfg.promo_text;
+        renderPlans();
         if (typeof cfg.adsgram_block_id === "string" && cfg.adsgram_block_id !== adsgramBlockId) {
           initAdsgram(cfg.adsgram_block_id);
         }
@@ -514,6 +509,7 @@
       if (reset) {
         currentPage = 1;
         grid.innerHTML = "";
+        loadedVideos = [];
         statusBox.style.display = "block";
         statusBox.textContent = "Videos load ho rahe hain...";
         loadMoreWrap.style.display = "none";
@@ -553,7 +549,8 @@
         }
 
         statusBox.style.display = "none";
-        items.forEach(renderCard);
+        loadedVideos.push(...items);
+        items.forEach((v) => renderCard(v, grid));
 
         if (currentPage < totalPages) {
           loadMoreWrap.style.display = "block";
@@ -571,16 +568,16 @@
     }
 
     function getBadgeInfo(video) {
-      const hasUrl = Boolean(safeHttpUrl(video.video_url));
+      const hasUrl = Boolean(video.has_video);
       if (!hasUrl || video.video_type === "link") return { label: "WEB", cls: "link" };
-      if (video.video_type === "hls" || (video.video_url || "").toLowerCase().includes(".m3u8")) {
+      if (video.video_type === "hls") {
         return { label: "HLS", cls: "hls" };
       }
       if (video.video_type === "video") return { label: "MP4", cls: "mp4" };
       return { label: "EMBED", cls: "embed" };
     }
 
-    function renderCard(video) {
+    function renderCard(video, target) {
       const card = document.createElement("div");
       card.className = "card";
 
@@ -616,33 +613,93 @@
 
       card.appendChild(thumbWrap);
       card.appendChild(body);
-      card.addEventListener("click", () => handleCardClick(video));
-      grid.appendChild(card);
+      card.addEventListener("click", () => openWatch(video));
+      target.appendChild(card);
     }
 
-    async function handleCardClick(video) {
+    async function api(path, data) {
+      const res = await fetch(path, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ initData: tg ? tg.initData : "", ...data })
+      });
+      return res.json();
+    }
+
+    function notify(message) {
+      if (tg && tg.initData && tg.isVersionAtLeast("6.2")) tg.showAlert(message);
+      else alert(message);
+    }
+
+    const LOCK_TEXT = {
+      blocked: "\uD83D\uDD12 Aapka stream lock hai. Admin se contact karein.",
+      removed: "\uD83D\uDD12 Access hata diya gaya hai. Bot mein /start karke dobara aayein.",
+      guest: "\uD83D\uDD12 Video dekhne ke liye Telegram bot se app kholein.",
+      missing: "Ye video ab available nahi hai."
+    };
+
+    async function openWatch(video) {
       if (isAdShowing) return;
+      const token = ++openToken;
+      stopPlayer();
+      sourceUrl = "";
+      $("watchTitle").textContent = video.title || "Video";
+      $("watchDesc").textContent = video.description || `${video.title || "Ye video"} — abhi dekhein. Full screen ke liye Rotate button dabayein.`;
+      $("watchType").textContent = getBadgeInfo(video).label;
+      $("watchDate").textContent = video.added_at ? new Date(video.added_at).toLocaleDateString("en-IN", { day: "numeric", month: "short", year: "numeric" }) : "";
+      $("watchPremium").style.display = "none";
+      $("sourceBtn").style.display = "none";
+      $("moreGrid").innerHTML = "";
+      loadedVideos.filter((v) => v.id !== video.id).slice(0, 8).forEach((v) => renderCard(v, $("moreGrid")));
+      showMessage("Load ho raha hai...");
+      watch.classList.add("open");
+      $("watchInfo").scrollTop = 0;
+      document.body.style.overflow = "hidden";
+      if (tg && tg.BackButton) tg.BackButton.show();
 
-      const now = Date.now();
-      const cooldownDone = adCooldownSec <= 0 || (now - lastAdShownAt) >= adCooldownSec * 1000;
-      const inTelegram = Boolean(tg && tg.initData);
+      let data;
+      try {
+        data = await api("/api/play", { id: String(video.id) });
+      } catch {
+        if (token === openToken) showMessage("Network error. Dobara try karein.");
+        return;
+      }
+      if (token !== openToken) return;
+      if (data.state !== "ok") {
+        showMessage(LOCK_TEXT[data.state] || "Play nahi ho paya.");
+        return;
+      }
+      sourceUrl = safeHttpUrl(data.source_url);
+      $("sourceBtn").style.display = sourceUrl ? "" : "none";
+      if (data.premium_days > 0) {
+        $("watchPremium").style.display = "";
+        $("watchPremium").textContent = `PREMIUM · ${data.premium_days} din`;
+      }
 
-      // Show AdsGram Interstitial inside Telegram Mini App, then auto-play video
-      if (adController && cooldownDone && inTelegram) {
+      const cooldownDone = adCooldownSec <= 0 || (Date.now() - lastAdShownAt) >= adCooldownSec * 1000;
+      if (!data.premium_days && adController && cooldownDone && tg && tg.initData) {
         isAdShowing = true;
         adOverlay.classList.add("open");
         try {
           await adController.show();
           lastAdShownAt = Date.now();
-        } catch (err) {
-          // No-fill / ad closed / network error -> still play video smoothly
+        } catch {
+          // No-fill / closed / network error -> video still plays
         } finally {
           adOverlay.classList.remove("open");
           isAdShowing = false;
         }
       }
+      if (token !== openToken) return;
+      openPlayer(data);
+    }
 
-      openPlayer(video);
+    function showMessage(message) {
+      playerArea.innerHTML = "";
+      const box = document.createElement("div");
+      box.className = "fallback-panel";
+      box.textContent = message;
+      playerArea.appendChild(box);
     }
 
     function showFallback(message, originalUrl) {
@@ -675,17 +732,11 @@
       destroyHls();
       const orig = safeHttpUrl(video.source_url);
       const vurl = safeHttpUrl(video.video_url);
-
-      modalTitle.textContent = video.title || "Video";
-      sourceLink.href = orig || "#";
-      sourceLink.style.display = orig ? "inline" : "none";
       playerArea.innerHTML = "";
 
       if (!vurl || video.video_type === "link") {
-        modalType.textContent = "External Page";
         showFallback("Is video ka player direct embed block karta hai. Neeche button se original page par dekhein.", orig);
       } else if (video.video_type === "hls" || vurl.toLowerCase().includes(".m3u8")) {
-        modalType.textContent = "HLS Stream";
         const vid = document.createElement("video");
         vid.controls = true;
         vid.autoplay = true;
@@ -711,7 +762,6 @@
           showFallback("Browser HLS play nahi kar pa raha. Original site par dekhein.", orig);
         }
       } else if (video.video_type === "video") {
-        modalType.textContent = "Direct Video (MP4)";
         const vid = document.createElement("video");
         vid.src = vurl;
         vid.controls = true;
@@ -722,7 +772,6 @@
         playerArea.appendChild(vid);
         vid.play().catch(() => {});
       } else {
-        modalType.textContent = "Embedded Player";
         const iframe = document.createElement("iframe");
         iframe.src = vurl;
         iframe.allowFullscreen = true;
@@ -731,19 +780,97 @@
         playerArea.appendChild(iframe);
       }
 
-      modal.classList.add("open");
     }
 
-    function closePlayerModal() {
+    function stopPlayer() {
       destroyHls();
-      modal.classList.remove("open");
+      const vid = playerArea.querySelector("video");
+      if (vid) { vid.onerror = null; vid.pause(); vid.removeAttribute("src"); vid.load(); }
       playerArea.innerHTML = "";
     }
 
-    closeModal.addEventListener("click", closePlayerModal);
-    modal.addEventListener("click", (e) => {
-      if (e.target === modal) closePlayerModal();
+    function setLandscape(on) {
+      playerWrap.classList.toggle("land", on);
+      if (!tg || !tg.initData) return;
+      try {
+        if (tg.isVersionAtLeast("8.0")) on ? tg.requestFullscreen() : tg.exitFullscreen();
+      } catch {}
+    }
+
+    function closeWatch() {
+      openToken++;
+      setLandscape(false);
+      stopPlayer();
+      watch.classList.remove("open");
+      document.body.style.overflow = "";
+      if (tg && tg.BackButton) tg.BackButton.hide();
+    }
+
+    function goBack() {
+      if (sheet.classList.contains("open")) sheet.classList.remove("open");
+      else if (playerWrap.classList.contains("land")) setLandscape(false);
+      else closeWatch();
+    }
+
+    function renderPlans() {
+      $("planList").innerHTML = "";
+      plans.forEach((p) => {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "plan";
+        const name = document.createElement("span");
+        name.textContent = `${p.days} din`;
+        const price = document.createElement("b");
+        price.textContent = `\u20B9${p.price}`;
+        btn.append(name, price);
+        btn.addEventListener("click", () => buyPlan(p.days, btn));
+        $("planList").appendChild(btn);
+      });
+    }
+
+    async function buyPlan(days, btn) {
+      if (!tg || !tg.initData) return notify("Telegram bot se app kholein.");
+      btn.disabled = true;
+      try {
+        const data = await api("/api/premium/request", { days });
+        sheet.classList.remove("open");
+        if (data.ok && data.contact_url) tg.openTelegramLink(data.contact_url);
+        else notify(data.message);
+      } catch {
+        notify("Request nahi gayi. Dobara try karein.");
+      } finally {
+        btn.disabled = false;
+      }
+    }
+
+    // Lock a running stream soon after the admin blocks or deletes the user
+    setInterval(async () => {
+      if (!watch.classList.contains("open") || !tg || !tg.initData) return;
+      try {
+        const data = await api("/api/me", {});
+        if (data.state !== "ok") {
+          openToken++;
+          setLandscape(false);
+          stopPlayer();
+          showMessage(LOCK_TEXT[data.state]);
+          $("sourceBtn").style.display = "none";
+        }
+      } catch {}
+    }, 15000);
+
+    $("closeWatch").addEventListener("click", closeWatch);
+    $("rotateBtn").addEventListener("click", () => setLandscape(true));
+    $("exitLand").addEventListener("click", () => setLandscape(false));
+    $("premiumBtn").addEventListener("click", () => sheet.classList.add("open"));
+    $("watchPremiumBtn").addEventListener("click", () => sheet.classList.add("open"));
+    $("closeSheet").addEventListener("click", () => sheet.classList.remove("open"));
+    sheet.addEventListener("click", (e) => { if (e.target === sheet) sheet.classList.remove("open"); });
+    $("sourceBtn").addEventListener("click", () => {
+      if (!sourceUrl) return;
+      if (tg && tg.initData) tg.openLink(sourceUrl);
+      else window.open(sourceUrl, "_blank", "noopener");
     });
+    if (tg && tg.BackButton) tg.BackButton.onClick(goBack);
 
     searchForm.addEventListener("submit", (e) => {
       e.preventDefault();

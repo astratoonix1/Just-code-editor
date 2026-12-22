@@ -19,7 +19,7 @@ import zlib
 from collections import Counter, deque
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta, timezone
-from urllib.parse import parse_qsl, urljoin, urlparse
+from urllib.parse import parse_qsl, quote, urljoin, urlparse
 
 import requests
 from apscheduler.schedulers.background import BackgroundScheduler
@@ -149,6 +149,17 @@ LOG_INDEX_TITLES = env_int("LOG_INDEX_TITLES", 15, 0, 30)
 ADSGRAM_BLOCK_ID = env_str("ADSGRAM_BLOCK_ID", "int-67021")
 ADSGRAM_COOLDOWN_SEC = env_int("ADSGRAM_COOLDOWN_SEC", 0, 0, 3600)
 
+# Premium, access control & watch page
+CONTACT_USERNAME = env_str("CONTACT_USERNAME").lstrip("@")  # your personal Telegram username
+PREMIUM_PLANS = {}
+for _p in env_list("PREMIUM_PLANS", "5:10,10:20,15:30,30:60"):
+    _d, _, _r = _p.partition(":")
+    if _d.isdigit() and _r.isdigit():
+        PREMIUM_PLANS[int(_d)] = int(_r)
+REQUIRE_TELEGRAM = env_bool("REQUIRE_TELEGRAM", True)
+INIT_DATA_MAX_AGE = env_int("INIT_DATA_MAX_AGE", 86400, 60)
+PROMO_TEXT = env_str("PROMO_TEXT", "Delicious Tasty Restaurant")
+
 # Web Admin panel (disabled until both ADMIN_EMAIL and ADMIN_PASSWORD are set)
 ADMIN_EMAIL = env_str("ADMIN_EMAIL").lower()
 ADMIN_PASSWORD = env_str("ADMIN_PASSWORD")
@@ -218,6 +229,21 @@ class SQLiteStore:
                     first_seen TEXT NOT NULL,
                     last_seen TEXT NOT NULL)"""
             )
+            cols = {r[1] for r in db.execute("PRAGMA table_info(videos)")}
+            if "description" not in cols:
+                db.execute("ALTER TABLE videos ADD COLUMN description TEXT DEFAULT ''")
+            db.execute(
+                """CREATE TABLE IF NOT EXISTS access (
+                    user_id INTEGER PRIMARY KEY,
+                    blocked INTEGER NOT NULL DEFAULT 0,
+                    removed INTEGER NOT NULL DEFAULT 0,
+                    premium_until TEXT NOT NULL DEFAULT '')"""
+            )
+            db.execute(
+                """CREATE TABLE IF NOT EXISTS plays (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    user_id INTEGER NOT NULL, title TEXT, at TEXT NOT NULL)"""
+            )
         db.close()
 
     def _connect(self):
@@ -279,15 +305,15 @@ class SQLiteStore:
                 with db:
                     cur = db.execute(
                         """INSERT INTO videos
-                           (url, title, thumbnail, video_url, video_type, added_at)
-                           VALUES (?, ?, ?, ?, ?, ?)
+                           (url, title, thumbnail, video_url, video_type, added_at, description)
+                           VALUES (?, ?, ?, ?, ?, ?, ?)
                            ON CONFLICT(url) DO UPDATE SET
                              title = CASE WHEN excluded.title != '' THEN excluded.title ELSE videos.title END,
                              thumbnail = CASE WHEN excluded.thumbnail != '' THEN excluded.thumbnail ELSE videos.thumbnail END,
                              video_url = CASE WHEN excluded.video_url != '' THEN excluded.video_url ELSE videos.video_url END,
                              video_type = CASE WHEN excluded.video_url != '' THEN excluded.video_type ELSE videos.video_type END""",
                         (item["url"], item["title"], item["thumbnail"], item["video_url"],
-                         item["video_type"], now_iso()),
+                         item["video_type"], now_iso(), item.get("description", "")),
                     )
                     db.execute("DELETE FROM failures WHERE url = ?", (item["url"],))
                     return cur.rowcount > 0
@@ -429,6 +455,53 @@ class SQLiteStore:
 
     def count_users(self):
         return self._query("SELECT COUNT(*) AS n FROM users")[0]["n"]
+
+    # --- Access, premium & play history ---
+    def get_video(self, item_id):
+        if not str(item_id).isdigit():
+            return None
+        rows = self._query("SELECT * FROM videos WHERE id = ?", (int(item_id),))
+        return dict(rows[0]) if rows else None
+
+    def get_user(self, uid):
+        rows = self._query("SELECT * FROM users WHERE user_id = ?", (uid,))
+        return dict(rows[0]) if rows else None
+
+    def get_access(self, uid):
+        rows = self._query("SELECT * FROM access WHERE user_id = ?", (uid,))
+        return dict(rows[0]) if rows else {}
+
+    def set_access(self, uid, **fields):
+        self._query("INSERT OR IGNORE INTO access (user_id) VALUES (?)", (uid,), write=True)
+        for key, value in fields.items():
+            if key in ("blocked", "removed", "premium_until"):
+                self._query(f"UPDATE access SET {key} = ? WHERE user_id = ?", (value, uid), write=True)
+
+    def list_access(self, kind):
+        if kind == "blocked":
+            rows = self._query("SELECT * FROM access WHERE blocked = 1 LIMIT 50")
+        else:
+            rows = self._query(
+                "SELECT * FROM access WHERE premium_until > ? ORDER BY premium_until LIMIT 50",
+                (now_iso(),))
+        return [dict(r) for r in rows]
+
+    def delete_user(self, uid):
+        self._query("DELETE FROM users WHERE user_id = ?", (uid,), write=True)
+        self._query("DELETE FROM plays WHERE user_id = ?", (uid,), write=True)
+
+    def add_play(self, uid, title):
+        self._query("INSERT INTO plays (user_id, title, at) VALUES (?, ?, ?)",
+                    (uid, title, now_iso()), write=True)
+
+    def user_plays(self, uid, limit=5):
+        rows = self._query("SELECT title, at FROM plays WHERE user_id = ? ORDER BY id DESC LIMIT ?",
+                           (uid, limit))
+        return [dict(r) for r in rows]
+
+    def wipe_users(self):
+        for table in ("users", "access", "plays"):
+            self._query(f"DELETE FROM {table}", write=True)
 
 
 class MongoStore:
@@ -615,6 +688,47 @@ class MongoStore:
     def count_users(self):
         return self.users.count_documents({})
 
+    # --- Access, premium & play history ---
+    def get_video(self, item_id):
+        from bson import ObjectId
+
+        if not ObjectId.is_valid(item_id):
+            return None
+        d = self.videos.find_one({"_id": ObjectId(item_id)})
+        return {**d, "id": str(d["_id"])} if d else None
+
+    def get_user(self, uid):
+        return self.users.find_one({"_id": uid})
+
+    def get_access(self, uid):
+        return self.db[f"{self.videos.name}_access"].find_one({"_id": uid}) or {}
+
+    def set_access(self, uid, **fields):
+        self.db[f"{self.videos.name}_access"].update_one(
+            {"_id": uid}, {"$set": {**fields, "user_id": uid}}, upsert=True)
+
+    def list_access(self, kind):
+        query = {"blocked": 1} if kind == "blocked" else {"premium_until": {"$gt": now_iso()}}
+        return list(self.db[f"{self.videos.name}_access"].find(query).limit(50))
+
+    def delete_user(self, uid):
+        self.users.delete_one({"_id": uid})
+        self.db[f"{self.videos.name}_plays"].delete_many({"user_id": uid})
+
+    def add_play(self, uid, title):
+        self.db[f"{self.videos.name}_plays"].insert_one(
+            {"user_id": uid, "title": title, "at": now_iso()})
+
+    def user_plays(self, uid, limit=5):
+        return list(self.db[f"{self.videos.name}_plays"]
+                    .find({"user_id": uid}).sort([("at", -1)]).limit(limit))
+
+    def wipe_users(self):
+        self.users.drop()
+        self.db[f"{self.videos.name}_access"].drop()
+        self.db[f"{self.videos.name}_plays"].drop()
+        self._indexed = False
+
 
 store = (MongoStore(MONGO_URI, MONGO_DB, MONGO_COLLECTION) if MONGO_URI
          else SQLiteStore(SQLITE_PATH))
@@ -640,24 +754,42 @@ def tg_api(method, payload=None, timeout=12):
         return None
 
 
+_log_queue = deque(maxlen=500)
+_log_thread_pid = None
+_log_thread_lock = threading.Lock()
+
+
+def _log_worker():
+    """One sender only: joins queued logs and waits when Telegram rate-limits."""
+    while True:
+        time.sleep(3)
+        if not _log_queue:
+            continue
+        batch = [_log_queue.popleft()]
+        while _log_queue and len("\n\n".join(batch + [_log_queue[0]])) < 3900:
+            batch.append(_log_queue.popleft())
+        res = tg_api("sendMessage", {
+            "chat_id": LOG_CHANNEL_ID, "text": "\n\n".join(batch),
+            "parse_mode": "HTML", "disable_web_page_preview": True,
+        })
+        wait = ((res or {}).get("parameters") or {}).get("retry_after")
+        if wait:
+            _log_queue.extendleft(reversed(batch))
+            time.sleep(min(int(wait), 60))
+
+
 def send_log_async(html_text):
-    """Sends a formatted HTML message to LOG_CHANNEL_ID in a background thread."""
+    """Queues a formatted HTML message for LOG_CHANNEL_ID."""
+    global _log_thread_pid
     if not (BOT_TOKEN and LOG_CHANNEL_ID and html_text):
         return
-    msg = html_text[:3950]
-
-    def _worker():
-        tg_api(
-            "sendMessage",
-            {
-                "chat_id": LOG_CHANNEL_ID,
-                "text": msg,
-                "parse_mode": "HTML",
-                "disable_web_page_preview": True,
-            },
-        )
-
-    threading.Thread(target=_worker, daemon=True).start()
+    if len(html_text) > 3900:
+        html_text = html_text[:3900].rsplit("\n", 1)[0]
+    _log_queue.append(html_text)
+    with _log_thread_lock:
+        if _log_thread_pid != os.getpid():
+            _log_thread_pid = os.getpid()
+            threading.Thread(target=_log_worker, daemon=True).start()
 
 
 def setup_telegram_webhook(base_url=None):
@@ -678,6 +810,7 @@ def setup_telegram_webhook(base_url=None):
         payload["secret_token"] = WEBHOOK_SECRET
 
     res = tg_api("setWebhook", payload)
+    register_bot_commands()
     if res and res.get("ok"):
         log.info("Telegram webhook registered -> %s", webhook_url)
     return res or {"ok": False, "error": "request failed"}
@@ -700,7 +833,9 @@ def _format_user_line(idx, u):
     uname_str = f"@{_esc(uname)}" if uname else "<i>No username</i>"
     src = _esc(u.get("source") or "bot")
     uid = _esc(u.get("user_id"))
-    return f"{idx}. <b>{_esc(name)}</b> — {uname_str}\n    ID: <code>{uid}</code> · {src}"
+    acc = store.get_access(int(u.get("user_id")))
+    badge = "🚫 Blocked" if acc.get("blocked") else ("💎 Premium" if premium_left(acc) else "Free")
+    return f"{idx}. <b>{_esc(name)}</b> — {uname_str}\n    ID: <code>{uid}</code> · {src} · {badge}"
 
 
 def build_users_page(page=1):
@@ -738,6 +873,8 @@ def record_telegram_user(user_obj, source="bot"):
     """Stores Telegram user & notifies LOG_CHANNEL_ID if brand new."""
     if not isinstance(user_obj, dict) or not user_obj.get("id"):
         return False
+    if store.get_access(int(user_obj["id"])).get("removed"):
+        return False  # deleted by admin: only /start brings them back
     is_new = store.upsert_user(
         user_id=user_obj["id"],
         username=user_obj.get("username", ""),
@@ -781,6 +918,11 @@ def verify_telegram_init_data(init_data):
     calc_hash = hmac.new(secret_key, check_str.encode(), hashlib.sha256).hexdigest()
     if not hmac.compare_digest(calc_hash, received_hash):
         return None
+    try:
+        if time.time() - int(data_map.get("auth_date", "0")) > INIT_DATA_MAX_AGE:
+            return None
+    except ValueError:
+        return None
     raw_user = data_map.get("user")
     if not raw_user:
         return None
@@ -791,133 +933,345 @@ def verify_telegram_init_data(init_data):
         return None
 
 
+def premium_left(acc):
+    """Whole days of premium left (rounded up), 0 if none."""
+    until = (acc or {}).get("premium_until") or ""
+    if until <= now_iso():
+        return 0
+    seconds = (datetime.fromisoformat(until) - datetime.now(timezone.utc)).total_seconds()
+    return max(1, int((seconds + 86399) // 86400))
+
+
+def access_state(uid):
+    if is_tg_admin(uid):
+        return "ok", store.get_access(int(uid))
+    acc = store.get_access(int(uid))
+    if acc.get("blocked"):
+        return "blocked", acc
+    if acc.get("removed"):
+        return "removed", acc
+    return "ok", acc
+
+
+def user_label(user):
+    uid = int(user.get("id") or user.get("user_id"))
+    name = " ".join(p for p in (user.get("first_name"), user.get("last_name")) if p) or "Unknown"
+    uname = (user.get("username") or "").lstrip("@")
+    return (f'<a href="tg://user?id={uid}">{_esc(name)}</a> '
+            f'{"@" + _esc(uname) if uname else "(no username)"}\nID: <code>{uid}</code>')
+
+
+def send(chat_id, text, keyboard=None):
+    payload = {"chat_id": chat_id, "text": text, "parse_mode": "HTML",
+               "disable_web_page_preview": True}
+    if keyboard:
+        payload["reply_markup"] = {"inline_keyboard": keyboard}
+    return tg_api("sendMessage", payload)
+
+
+def grant_premium(uid, days):
+    current = store.get_access(uid).get("premium_until") or ""
+    start = datetime.fromisoformat(current) if current > now_iso() else datetime.now(timezone.utc)
+    until = start + timedelta(days=days)
+    store.set_access(uid, premium_until=until.isoformat(timespec="microseconds"))
+    nice = until.astimezone(timezone(timedelta(hours=5, minutes=30))).strftime("%d %b %Y, %I:%M %p IST")
+    send(uid, f"💎 <b>Premium active!</b>\n+{days} din · {nice} tak\nAb ads nahi aayenge.")
+    send_log_async(f"💎 <b>Premium diya</b> +{days}d\nID: <code>{uid}</code> · till {nice}")
+    return f"✅ <code>{uid}</code> ko {days} din premium mil gaya ({nice} tak)."
+
+
+def admin_user_action(verb, uid, days=0):
+    """Shared by commands and inline buttons."""
+    if verb in ("block", "del") and is_tg_admin(uid):
+        return "⛔ Admin ko block/delete nahi kar sakte."
+    if verb == "give":
+        if not 1 <= days <= 3650:
+            return "Days 1 se 3650 ke beech do."
+        if store.get_access(uid).get("removed"):
+            return "Ye user deleted hai. Pehle usse /start karne bolo."
+        return grant_premium(uid, days)
+    if verb == "unprem":
+        store.set_access(uid, premium_until="")
+        send(uid, "Aapka premium band kar diya gaya hai.")
+        msg = f"❎ Premium remove: <code>{uid}</code>"
+    elif verb == "block":
+        store.set_access(uid, blocked=1)
+        msg = f"🚫 Blocked (stream locked): <code>{uid}</code>"
+    elif verb == "unblock":
+        store.set_access(uid, blocked=0)
+        msg = f"✅ Unblocked: <code>{uid}</code>"
+    elif verb == "del":
+        store.delete_user(uid)
+        store.set_access(uid, removed=1, premium_until="")
+        msg = f"🗑 User deleted: <code>{uid}</code> (dobara /start karna padega)"
+    else:
+        return "Unknown action"
+    send_log_async(msg)
+    return msg
+
+
+def user_card(uid):
+    user = store.get_user(uid)
+    acc = store.get_access(uid)
+    if not user and not acc:
+        return "User nahi mila.", None
+    days = premium_left(acc)
+    lines = [user_label(user) if user else f"ID: <code>{uid}</code>",
+             f"Premium: <b>{str(days) + ' din baaki' if days else 'Nahi'}</b>",
+             f"Status: <b>{'Blocked' if acc.get('blocked') else 'Deleted' if acc.get('removed') else 'Active'}</b>"]
+    if user:
+        lines.append(f"Joined: {user.get('first_seen', '')[:10]} · Last seen: {user.get('last_seen', '')[:10]}")
+    plays = store.user_plays(uid)
+    if plays:
+        lines.append("\n<b>Last plays:</b>")
+        lines += [f"• {_esc((p.get('title') or '')[:70])}" for p in plays]
+    block = "unblock" if acc.get("blocked") else "block"
+    keyboard = [
+        [{"text": f"💎 +{d} din", "callback_data": f"act:give:{uid}:{d}"} for d in sorted(PREMIUM_PLANS)],
+        [{"text": "❎ Remove premium", "callback_data": f"act:unprem:{uid}"},
+         {"text": "✅ Unblock" if block == "unblock" else "🚫 Block", "callback_data": f"act:{block}:{uid}"}],
+        [{"text": "🗑 Delete user", "callback_data": f"act:askdel:{uid}"}],
+    ]
+    return "\n".join(lines), keyboard
+
+
+_premium_requests = {}
+
+
+def plan_keyboard():
+    return [[{"text": f"💎 {d} din — ₹{p}", "callback_data": f"buy:{d}"}]
+            for d, p in sorted(PREMIUM_PLANS.items())]
+
+
+def request_premium(user, days):
+    """User tapped a plan: tell the admins and return the contact link."""
+    uid = int(user["id"])
+    if days not in PREMIUM_PLANS:
+        return False, "Ye plan available nahi hai.", ""
+    state, _ = access_state(uid)
+    if state != "ok":
+        return False, "Aapka access band hai.", ""
+    price = PREMIUM_PLANS[days]
+    link = ""
+    if CONTACT_USERNAME:
+        text = f"Hi, mujhe {days} din ka premium (₹{price}) chahiye. Mera ID: {uid}"
+        link = f"https://t.me/{CONTACT_USERNAME}?text={quote(text)}"
+    message = "Request bhej di gayi. Admin aapse contact karega."
+    if time.time() - _premium_requests.get((uid, days), 0) < 60:
+        return True, message, link
+    _premium_requests[(uid, days)] = time.time()
+    note = f"🛒 <b>Premium Request</b>\n{user_label(user)}\nPlan: <b>{days} din — ₹{price}</b>"
+    for admin_id in ADMIN_IDS:
+        send(admin_id, note, [[{"text": f"✅ Payment mil gaya, {days} din do",
+                                "callback_data": f"act:give:{uid}:{days}"}],
+                              [{"text": "👤 User info", "callback_data": f"act:info:{uid}"}]])
+    send_log_async(note)
+    return True, message, link
+
+
+ADMIN_HELP = """<b>👑 Admin commands</b>
+/user — users list
+/userinfo ID — detail + buttons
+/premium ID DAYS — premium do
+/removepremium ID — premium hatao
+/premiumlist — premium users
+/block ID — stream lock
+/unblock ID — lock hatao
+/blocklist — blocked users
+/deleteuser ID — user nikalo
+/stats — totals
+/sync — abhi sync karo
+/retry — failed links dobara
+/pause — auto sync band
+/resume — auto sync chalu
+/testlog — log channel test
+/deleteall — database delete (confirm ke saath)
+/dminem — /deleteall jaisa hi"""
+
+USER_HELP = """<b>Commands</b>
+/start — videos kholo
+/premium — premium plans
+/id — apna Telegram ID
+/help — ye list"""
+
+
+def register_bot_commands():
+    def cmds(text):
+        out = []
+        for line in text.splitlines():
+            if line.startswith("/"):
+                name, _, desc = line.partition(" — ")
+                out.append({"command": name.split()[0][1:], "description": desc or name})
+        return out
+
+    tg_api("setMyCommands", {"commands": cmds(USER_HELP)})
+    for admin_id in ADMIN_IDS:
+        tg_api("setMyCommands", {"commands": cmds(ADMIN_HELP) + cmds(USER_HELP),
+                                 "scope": {"type": "chat", "chat_id": admin_id}})
+
+
+def handle_callback(cb):
+    cb_id = cb.get("id")
+    user = cb.get("from") or {}
+    uid = user.get("id")
+    data = (cb.get("data") or "").strip()
+    msg = cb.get("message") or {}
+    chat_id = (msg.get("chat") or {}).get("id")
+
+    def answer(text="", alert=False):
+        tg_api("answerCallbackQuery", {"callback_query_id": cb_id, "text": text, "show_alert": alert})
+
+    if data.startswith("buy:"):
+        days = int(data[4:]) if data[4:].isdigit() else 0
+        ok, message, link = request_premium(user, days)
+        answer(message, True)
+        if ok and link:
+            send(chat_id, "Payment ke liye admin ko message karein:",
+                 [[{"text": "💬 Contact Admin", "url": link}]])
+        return
+    if data == "noop":
+        return answer()
+    if not is_tg_admin(uid):
+        return answer("Sirf Admin yeh use kar sakta hai.", True)
+
+    parts = data.split(":")
+    if parts[0] == "users_page":
+        text, keyboard = build_users_page(int(parts[1]))
+        tg_api("editMessageText", {"chat_id": chat_id, "message_id": msg.get("message_id"),
+                                   "text": text, "parse_mode": "HTML", "reply_markup": keyboard})
+        return answer()
+    if parts[0] == "wipe":
+        answer()
+        asked = store.get_meta(f"wipe:{uid}", 0)
+        store.set_meta(f"wipe:{uid}", 0)
+        tg_api("editMessageReplyMarkup", {"chat_id": chat_id, "message_id": msg.get("message_id")})
+        if parts[1] == "cancel":
+            return send(chat_id, "Cancel. Kuch delete nahi hua.")
+        if time.time() - (asked or 0) > 60:
+            return send(chat_id, "Confirm expire ho gaya. /deleteall dobara bhejo.")
+        everything = parts[1] == "all"
+        if not wipe_data(True, include_users=everything):
+            return send(chat_id, "Sync chal raha hai, ek minute baad try karo.")
+        what = "Poora database (videos, users, premium, history)" if everything else "Saare videos"
+        send_log_async(f"🗑 <b>{what} delete</b> by <code>{uid}</code>")
+        return send(chat_id, f"✅ {what} delete ho gaya. Auto sync PAUSED hai, /resume se chalu karo.")
+    if parts[0] == "act" and len(parts) >= 3 and parts[2].isdigit():
+        verb, target = parts[1], int(parts[2])
+        answer()
+        if verb == "info":
+            text, keyboard = user_card(target)
+            return send(chat_id, text, keyboard)
+        if verb == "askdel":
+            return send(chat_id, f"<code>{target}</code> ko delete karein?",
+                        [[{"text": "Haan, delete", "callback_data": f"act:del:{target}"}]])
+        days = int(parts[3]) if len(parts) > 3 and parts[3].isdigit() else 0
+        return send(chat_id, admin_user_action(verb, target, days))
+    answer()
+
+
 def handle_telegram_update(update):
     """Processes incoming Telegram message & callback_query updates."""
     if not isinstance(update, dict):
         return
+    if update.get("callback_query"):
+        return handle_callback(update["callback_query"])
 
-    # 1. Inline button clicks (Prev / Next / Refresh)
-    cb = update.get("callback_query")
-    if cb:
-        cb_id = cb.get("id")
-        from_user = cb.get("from") or {}
-        uid = from_user.get("id")
-        data = (cb.get("data") or "").strip()
-        msg = cb.get("message") or {}
-        chat_id = (msg.get("chat") or {}).get("id")
-        message_id = msg.get("message_id")
-
-        if data == "noop":
-            tg_api("answerCallbackQuery", {"callback_query_id": cb_id})
-            return
-
-        if data.startswith("users_page:"):
-            if not is_tg_admin(uid):
-                tg_api(
-                    "answerCallbackQuery",
-                    {"callback_query_id": cb_id, "text": "Sirf Admin yeh use kar sakta hai.", "show_alert": True},
-                )
-                return
-            try:
-                page = int(data.split(":", 1)[1])
-            except ValueError:
-                page = 1
-            text, keyboard = build_users_page(page)
-            tg_api(
-                "editMessageText",
-                {
-                    "chat_id": chat_id,
-                    "message_id": message_id,
-                    "text": text,
-                    "parse_mode": "HTML",
-                    "reply_markup": keyboard,
-                    "disable_web_page_preview": True,
-                },
-            )
-            tg_api("answerCallbackQuery", {"callback_query_id": cb_id})
-            return
-
-        tg_api("answerCallbackQuery", {"callback_query_id": cb_id})
-        return
-
-    # 2. Text commands
     message = update.get("message")
     if not message:
         return
-    chat = message.get("chat") or {}
-    chat_id = chat.get("id")
-    from_user = message.get("from") or {}
-    uid = from_user.get("id")
+    chat_id = (message.get("chat") or {}).get("id")
+    user = message.get("from") or {}
+    uid = user.get("id")
     text = (message.get("text") or "").strip()
+    if not uid or user.get("is_bot"):
+        return
+    words = text.split()
+    cmd = words[0].split("@")[0].lower() if text.startswith("/") else ""
+    args = words[1:]
 
-    if from_user.get("id") and not from_user.get("is_bot"):
-        try:
-            record_telegram_user(from_user, source="bot")
-        except Exception:
-            log.exception("Failed to record bot user")
-
-    if not text.startswith("/"):
+    if cmd == "/start" and store.get_access(uid).get("removed"):
+        store.set_access(uid, removed=0)
+    try:
+        record_telegram_user(user, source="bot")
+    except Exception:
+        log.exception("Failed to record bot user")
+    if not cmd:
         return
 
-    cmd = text.split()[0].split("@")[0].lower()
+    admin = is_tg_admin(uid)
+    state, acc = access_state(uid)
+    if state == "blocked":
+        return send(chat_id, "🔒 Aapko block kiya gaya hai.")
+    if state == "removed":
+        return send(chat_id, "Access ke liye pehle /start bhejein.")
 
     if cmd == "/start":
-        welcome = (
-            "👋 <b>Welcome!</b>\n\n"
-            "Neeche button par click karke saare latest videos dekhein."
-        )
-        payload = {"chat_id": chat_id, "text": welcome, "parse_mode": "HTML"}
+        keyboard = []
         if WEBAPP_URL.startswith("https://"):
-            payload["reply_markup"] = {
-                "inline_keyboard": [[{"text": "🎬 Open Videos", "web_app": {"url": WEBAPP_URL}}]]
-            }
-        tg_api("sendMessage", payload)
-        return
+            keyboard.append([{"text": "🎬 Open Videos", "web_app": {"url": WEBAPP_URL}}])
+        return send(chat_id, "👋 <b>Welcome!</b>\n\nNeeche button se latest videos dekhein.\nPremium: /premium",
+                    keyboard + plan_keyboard())
+    if cmd == "/help":
+        return send(chat_id, (ADMIN_HELP + "\n\n" if admin else "") + USER_HELP)
+    if cmd == "/id":
+        return send(chat_id, f"Aapka ID: <code>{uid}</code>")
+    if cmd == "/premium" and not (admin and args):
+        days = premium_left(acc)
+        head = f"💎 Premium: {days} din baaki." if days else "💎 <b>Premium</b> — bina ads ke dekhein."
+        return send(chat_id, head, plan_keyboard())
+    if not admin:
+        return send(chat_id, "⛔ Sirf Admin yeh command use kar sakta hai.")
+
+    verbs = {"/premium": "give", "/removepremium": "unprem", "/block": "block",
+             "/unblock": "unblock", "/deleteuser": "del", "/userinfo": "info"}
+    if cmd in verbs:
+        verb = verbs[cmd]
+        if not args or not args[0].isdigit() or (verb == "give" and not (len(args) > 1 and args[1].isdigit())):
+            usage = f"{cmd} ID DAYS" if verb == "give" else f"{cmd} ID"
+            return send(chat_id, f"Format: <code>{usage}</code>")
+        target = int(args[0])
+        if verb == "info":
+            card, keyboard = user_card(target)
+            return send(chat_id, card, keyboard)
+        if verb == "del":
+            return send(chat_id, f"<code>{target}</code> ko delete karein?",
+                        [[{"text": "Haan, delete", "callback_data": f"act:del:{target}"}]])
+        return send(chat_id, admin_user_action(verb, target, int(args[1]) if verb == "give" else 0))
 
     if cmd in ("/user", "/users"):
-        if not is_tg_admin(uid):
-            tg_api("sendMessage", {"chat_id": chat_id, "text": "⛔ Sirf Admin yeh command use kar sakta hai."})
-            return
-        reply_text, keyboard = build_users_page(1)
-        tg_api(
-            "sendMessage",
-            {
-                "chat_id": chat_id,
-                "text": reply_text,
-                "parse_mode": "HTML",
-                "reply_markup": keyboard,
-                "disable_web_page_preview": True,
-            },
-        )
-        return
-
+        body, keyboard = build_users_page(1)
+        return send(chat_id, body, keyboard["inline_keyboard"])
+    if cmd in ("/premiumlist", "/blocklist"):
+        kind = "premium" if cmd == "/premiumlist" else "blocked"
+        lines = []
+        for row in store.list_access(kind):
+            extra = f" — {premium_left(row)} din" if kind == "premium" else ""
+            lines.append(f"• <code>{row['user_id']}</code>{extra}")
+        return send(chat_id, f"<b>{kind.title()} users</b>\n" + ("\n".join(lines) or "Koi nahi."))
+    if cmd in ("/deleteall", "/dminem"):
+        store.set_meta(f"wipe:{uid}", time.time())
+        return send(chat_id, "⚠️ <b>Confirm: database delete karna hai?</b>\nYe wapas nahi aayega. 60 second mein chuno.",
+                    [[{"text": "🎬 Sirf videos", "callback_data": "wipe:videos"}],
+                     [{"text": "💣 SAB KUCH (users + premium + block bhi)", "callback_data": "wipe:all"}],
+                     [{"text": "❌ Cancel", "callback_data": "wipe:cancel"}]])
     if cmd == "/stats":
-        if not is_tg_admin(uid):
-            tg_api("sendMessage", {"chat_id": chat_id, "text": "⛔ Sirf Admin yeh command use kar sakta hai."})
-            return
         total_v, playable_v = store.count_all()
-        total_u = store.count_users()
-        fails = store.failure_count()
-        snap = get_status_snapshot()
-        stats_msg = (
-            "📊 <b>Bot &amp; Scraper Stats</b>\n\n"
-            f"🎬 Total Videos: <b>{total_v}</b> (Playable: <b>{playable_v}</b>)\n"
-            f"👥 Total Users: <b>{total_u}</b>\n"
-            f"⚠️ Failed/Blocked Links: <b>{fails}</b>\n"
-            f"💾 Database: <code>{_esc(store.name)}</code>\n"
-            f"⚙️ Sync: <b>{'Running' if snap.get('running') else 'Idle'}</b>"
-        )
-        tg_api("sendMessage", {"chat_id": chat_id, "text": stats_msg, "parse_mode": "HTML"})
-        return
-
-    if cmd == "/sync":
-        if not is_tg_admin(uid):
-            tg_api("sendMessage", {"chat_id": chat_id, "text": "⛔ Sirf Admin yeh command use kar sakta hai."})
-            return
-        started = start_sync()
-        msg = "🔄 Sync start ho gaya hai! Naye files aate hi Log Channel mein update aa jayega." if started else "⏳ Sync pehle se chal raha hai."
-        tg_api("sendMessage", {"chat_id": chat_id, "text": msg})
-        return
+        return send(chat_id,
+                    f"📊 <b>Stats</b>\n🎬 Videos: <b>{total_v}</b> (Playable: {playable_v})\n"
+                    f"👥 Users: <b>{store.count_users()}</b>\n💎 Premium: <b>{len(store.list_access('premium'))}</b>\n"
+                    f"⚠️ Failed: <b>{store.failure_count()}</b>\n💾 DB: <code>{_esc(store.name)}</code>\n"
+                    f"⚙️ Sync: <b>{'Paused' if store.get_paused() else 'Running' if get_status_snapshot().get('running') else 'Idle'}</b>")
+    if cmd in ("/sync", "/retry"):
+        note = f"{store.retry_failed()} failed links reset. " if cmd == "/retry" else ""
+        started = start_sync(force_refresh_sitemap=cmd == "/retry")
+        return send(chat_id, note + ("🔄 Sync start ho gaya." if started else "⏳ Sync pehle se chal raha hai."))
+    if cmd in ("/pause", "/resume"):
+        store.set_paused(cmd == "/pause")
+        return send(chat_id, "⏸ Auto sync band." if cmd == "/pause" else "▶️ Auto sync chalu.")
+    if cmd == "/testlog":
+        send_log_async("✅ <b>Test Log</b>")
+        return send(chat_id, "Test log bhej diya." if LOG_CHANNEL_ID else "LOG_CHANNEL_ID set nahi hai.")
+    return send(chat_id, "Unknown command. /help dekho.")
 
 
 # ---------------------------------------------------------------------------
@@ -1449,6 +1803,7 @@ def scrape_page(url, sitemap_meta=None):
     return {
         "url": url,
         "title": (title or url)[:250],
+        "description": meta_val(soup, "og:description", "description", "twitter:description")[:600],
         "thumbnail": thumbnail,
         "video_url": video_url,
         "video_type": video_type if video_url else "link",
@@ -1775,7 +2130,67 @@ def public_config():
         adsgram_block_id=ADSGRAM_BLOCK_ID,
         ad_cooldown_sec=ADSGRAM_COOLDOWN_SEC,
         bot_enabled=bool(BOT_TOKEN),
+        promo_text=PROMO_TEXT,
+        plans=[{"days": d, "price": p} for d, p in sorted(PREMIUM_PLANS.items())],
     )
+
+
+def _request_user():
+    """Returns (body, verified Telegram user or None)."""
+    body = request.get_json(silent=True)
+    body = body if isinstance(body, dict) else {}
+    init_data = body.get("initData")
+    return body, verify_telegram_init_data(init_data) if isinstance(init_data, str) else None
+
+
+@app.post("/api/me")
+def me():
+    _, user = _request_user()
+    if not user:
+        return jsonify(state="guest" if REQUIRE_TELEGRAM and BOT_TOKEN else "ok", premium_days=0)
+    state, acc = access_state(user["id"])
+    return jsonify(state=state, premium_days=premium_left(acc))
+
+
+@app.post("/api/play")
+def play():
+    """The only place a stream URL is handed out, so block/delete can lock it."""
+    body, user = _request_user()
+    if not user and REQUIRE_TELEGRAM and BOT_TOKEN:
+        return jsonify(state="guest"), 403
+    state, acc = access_state(user["id"]) if user else ("ok", {})
+    if state != "ok":
+        if state == "blocked":
+            send_log_async(f"🔒 <b>Blocked user ne play try kiya</b>\n{user_label(user)}")
+        return jsonify(state=state), 403
+    video = store.get_video(str(body.get("id", "")))
+    if not video:
+        return jsonify(state="missing"), 404
+    days = premium_left(acc)
+    if user:
+        record_telegram_user(user, source="miniapp")
+        store.add_play(user["id"], video["title"])
+        send_log_async(
+            f"▶️ <b>Play</b> {'💎 Premium (' + str(days) + 'd)' if days else 'Free'}\n"
+            f"{user_label(user)}\nFile: <b>{_esc(video['title'][:150])}</b>"
+        )
+    return jsonify(
+        state="ok", premium_days=days, video_url=video["video_url"],
+        video_type=video["video_type"], source_url=video["url"],
+    )
+
+
+@app.post("/api/premium/request")
+def premium_request():
+    body, user = _request_user()
+    if not user:
+        return jsonify(ok=False, message="Telegram bot ke andar se kholein."), 403
+    try:
+        days = int(body.get("days"))
+    except (TypeError, ValueError):
+        days = 0
+    ok, message, link = request_premium(user, days)
+    return jsonify(ok=ok, message=message, contact_url=link)
 
 
 @app.post("/api/track-user")
@@ -1849,9 +2264,9 @@ def videos():
             "id": r["id"],
             "title": r["title"],
             "thumbnail": r["thumbnail"],
-            "video_url": r["video_url"],
+            "description": r.get("description") or "",
+            "has_video": bool(r["video_url"]),
             "video_type": r["video_type"] or ("embed" if r["video_url"] else "link"),
-            "source_url": r["url"],
             "added_at": r["added_at"],
         } for r in rows],
     )
@@ -1888,6 +2303,9 @@ def sync_status():
     except Exception:
         total = playable = fail_count = user_count = 0
         fail_summary = {}
+    if not is_admin():
+        snap = {**snap, "recent_events": []}
+        user_count = None
     return jsonify(
         database=store.name,
         stored_total=total,
@@ -2104,26 +2522,33 @@ def admin_logout():
     return redirect(url_for("admin"))
 
 
-def delete_everything(pause):
+def wipe_data(pause, include_users=False):
+    """Deletes videos (and optionally all user data). False if a sync would not stop."""
     if pause:
         store.set_paused(True)
     cancel_sync.set()
     try:
         if not sync_lock.acquire(timeout=90):
-            flash("Sync abhi chal raha hai, ek minute baad dobara try karo.")
-            return
+            return False
         try:
             store.delete_all()
+            if include_users:
+                store.wipe_users()
             with state_lock:
                 status["last_result"] = None
                 _recent_events.clear()
                 status["recent_events"] = []
             _persist_status()
-            flash("Saare videos delete ho gaye.")
+            return True
         finally:
             sync_lock.release()
     finally:
         cancel_sync.clear()
+
+
+def delete_everything(pause):
+    ok = wipe_data(pause)
+    flash("Saare videos delete ho gaye." if ok else "Sync abhi chal raha hai, ek minute baad dobara try karo.")
 
 
 @app.post("/admin/action")
