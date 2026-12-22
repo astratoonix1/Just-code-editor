@@ -362,7 +362,6 @@
       <div class="chips"><span class="chip" id="watchType"></span><span class="chip" id="watchDate"></span><span class="chip gold" id="watchPremium"></span></div>
       <div class="actions">
         <button class="wbtn" id="watchPremiumBtn" type="button">&#128142; Premium</button>
-        <button class="wbtn" id="sourceBtn" type="button">Open Original</button>
       </div>
       <div class="desc" id="watchDesc"></div>
       <div class="neon"><span id="promoText">Delicious Tasty Restaurant</span></div>
@@ -409,7 +408,6 @@
     let plans = [];
     let loadedVideos = [];
     let openToken = 0;
-    let sourceUrl = "";
 
     let currentPage = 1;
     let totalPages = 1;
@@ -642,13 +640,11 @@
       if (isAdShowing) return;
       const token = ++openToken;
       stopPlayer();
-      sourceUrl = "";
       $("watchTitle").textContent = video.title || "Video";
       $("watchDesc").textContent = video.description || `${video.title || "Ye video"} — abhi dekhein. Full screen ke liye Rotate button dabayein.`;
       $("watchType").textContent = getBadgeInfo(video).label;
       $("watchDate").textContent = video.added_at ? new Date(video.added_at).toLocaleDateString("en-IN", { day: "numeric", month: "short", year: "numeric" }) : "";
       $("watchPremium").style.display = "none";
-      $("sourceBtn").style.display = "none";
       $("moreGrid").innerHTML = "";
       loadedVideos.filter((v) => v.id !== video.id).slice(0, 8).forEach((v) => renderCard(v, $("moreGrid")));
       showMessage("Load ho raha hai...");
@@ -669,8 +665,6 @@
         showMessage(LOCK_TEXT[data.state] || "Play nahi ho paya.");
         return;
       }
-      sourceUrl = safeHttpUrl(data.source_url);
-      $("sourceBtn").style.display = sourceUrl ? "" : "none";
       if (data.premium_days > 0) {
         $("watchPremium").style.display = "";
         $("watchPremium").textContent = `PREMIUM · ${data.premium_days} din`;
@@ -853,7 +847,6 @@
           setLandscape(false);
           stopPlayer();
           showMessage(LOCK_TEXT[data.state]);
-          $("sourceBtn").style.display = "none";
         }
       } catch {}
     }, 15000);
@@ -865,11 +858,6 @@
     $("watchPremiumBtn").addEventListener("click", () => sheet.classList.add("open"));
     $("closeSheet").addEventListener("click", () => sheet.classList.remove("open"));
     sheet.addEventListener("click", (e) => { if (e.target === sheet) sheet.classList.remove("open"); });
-    $("sourceBtn").addEventListener("click", () => {
-      if (!sourceUrl) return;
-      if (tg && tg.initData) tg.openLink(sourceUrl);
-      else window.open(sourceUrl, "_blank", "noopener");
-    });
     if (tg && tg.BackButton) tg.BackButton.onClick(goBack);
 
     searchForm.addEventListener("submit", (e) => {
